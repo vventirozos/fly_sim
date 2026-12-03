@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Fly brain in a dangerous world</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+.viz-root {
+  color-scheme: light;
+  --surface-0: #f6f5f2; --surface-1: #ffffff; --border: #e2e0da;
+  --text-primary: #191919; --text-secondary: #666666; --grid: #ecebe7;
+  --series-1: #257de0; --series-2: #f47230; --event: #191919; --onset: #9c9c9c;
+  --critical: #c62828; --good: #1b7f2a;
+  --later: #ec4647; --earlier: #257de0; --mid: #efefef;
+}
+@media (prefers-color-scheme: dark) {
+  :root:where(:not([data-theme="light"])) .viz-root {
+    color-scheme: dark;
+    --surface-0: #111111; --surface-1: #191919; --border: #2c2c2c;
+    --text-primary: #efefef; --text-secondary: #9c9c9c; --grid: #262626;
+    --series-1: #338ced; --series-2: #e76624; --event: #efefef; --onset: #6f6f6f;
+    --critical: #ef6b6b; --good: #3cc152;
+    --later: #eb6263; --earlier: #338ced; --mid: #383838;
+  }
+}
+:root[data-theme="dark"] .viz-root {
+  color-scheme: dark;
+  --surface-0: #111111; --surface-1: #191919; --border: #2c2c2c;
+  --text-primary: #efefef; --text-secondary: #9c9c9c; --grid: #262626;
+  --series-1: #338ced; --series-2: #e76624; --event: #efefef; --onset: #6f6f6f;
+  --critical: #ef6b6b; --good: #3cc152;
+  --later: #eb6263; --earlier: #338ced; --mid: #383838;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.viz-root { background: var(--surface-0); color: var(--text-primary); min-height: 100vh;
+  font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif; padding: 32px 24px 64px; }
+.wrap { max-width: 1180px; margin: 0 auto; }
+h1 { font-size: 26px; margin: 0 0 4px; letter-spacing: -0.01em; }
+h2 { font-size: 19px; margin: 0 0 2px; }
+h3 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: var(--text-secondary); margin: 18px 0 8px; font-weight: 600; }
+p.lede { color: var(--text-secondary); max-width: 760px; margin: 0 0 24px; }
+.card { background: var(--surface-1); border: 1px solid var(--border); border-radius: 12px; padding: 20px 22px; margin-bottom: 20px; }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+th, td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--grid); vertical-align: middle; }
+th { font-weight: 600; color: var(--text-secondary); font-size: 12px; }
+td.num, th.num { text-align: right; }
+.tag { white-space: nowrap; display: inline-flex; align-items: center; gap: 6px; font-weight: 600; }
+.tag.bad { color: var(--critical); } .tag.ok { color: var(--good); }
+#outcomes .tag { white-space: normal; display: inline; }
+#outcomes td:nth-child(2) { min-width: 220px; }
+#nav { display: flex; flex-wrap: wrap; gap: 4px 14px; } #nav a { white-space: nowrap; }
+.grid2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; }
+@media (max-width: 900px) { .grid2 { grid-template-columns: 1fr; } }
+video { width: 100%; border-radius: 8px; background: #000; display: block; }
+.sub { color: var(--text-secondary); font-size: 13px; }
+.bar { height: 8px; border-radius: 0 4px 4px 0; background: var(--series-1); display: inline-block; vertical-align: middle; }
+svg text { fill: var(--text-secondary); font-size: 11px; }
+.tip { position: fixed; pointer-events: none; background: var(--surface-1); color: var(--text-primary);
+  border: 1px solid var(--border); border-radius: 6px; padding: 6px 9px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.15); display: none; z-index: 10; }
+.legend { display: flex; gap: 16px; font-size: 12px; color: var(--text-secondary); margin-top: 4px; flex-wrap: wrap; }
+.legend span::before { content: ""; display: inline-block; width: 14px; height: 0; border-top: 2px solid var(--event); margin-right: 6px; vertical-align: middle; }
+.legend span.onset::before { border-top: 2px dashed var(--onset); }
+.legend span.caught::before { border-top-color: var(--critical); }
+nav a { color: var(--series-1); margin-right: 14px; text-decoration: none; font-weight: 500; }
+.caveat { font-size: 13px; color: var(--text-secondary); }
+.caveat li { margin-bottom: 4px; }
+.mdt{width:auto;margin:6px 0 10px}.mdt th,.mdt td{padding:4px 10px}
+</style>
+</head>
+<body>
+<div class="viz-root"><div class="wrap">
+  <h1>A fly brain in a dangerous world</h1>
+  <p class="lede">The whole FlyWire connectome (138,639 neurons, 15M connections) runs as a spiking network in closed loop with a simulated fly body (NeuroMechFly, MuJoCo).
+  Dangers in the world drive sensory neurons; the fly moves only through the descending neurons the brain itself activates.
+  Optional add-ons: <b>flyvis</b> compound eyes (the connectome-constrained optic lobe sees the rendered scene) and the <b>MANC nerve cord</b> (23,628 neurons) between brain and legs. Runs ending in <code>_flyvis</code> / <code>_vnc</code> use them.</p>
+  <nav id="nav"><a href="#scientist">AI scientist</a><a href="#validation">validation</a><a href="#lesions">lesion screen</a></nav>
+
+  <div class="card">
+    <h2>Outcomes</h2>
+    <table id="outcomes"><thead><tr><th>Run</th><th>Danger / manipulation</th><th>What the fly did</th><th class="num">Neurons that fired</th></tr></thead><tbody></tbody></table>
+  </div>
+
+  <div class="card" id="validation" hidden>
+    <h2>Does the model match real flies?</h2>
+    <div class="sub">Open-loop tests: switch on a neuron population (like optogenetics) for 1 s and measure a readout neuron, 3 seeds each. Expected behaviour is from the cited experiments.</div>
+    <div class="vtable" style="margin-top:12px"></div>
+  </div>
+  <div class="card" id="scientist" hidden>
+    <h2>AI scientist: a local LLM experiments on the fly brain</h2>
+    <div class="sub">The model Ghost uses on Eva (llama-server, Inkling-2-Mini) gets tools to search cell types, read the connectome, probe the brain and run closed-loop experiments. Each investigation below is the model's own notebook summary, followed by a reviewer check.</div>
+    <div class="sci"></div>
+  </div>
+  <div class="card" id="lesions" hidden>
+    <h2>Lesion screen of the escape circuit</h2>
+    <div class="sub lsub"></div>
+    <div class="lchart" style="margin-top:12px"></div>
+    <div class="legend" style="margin-top:8px"><span style="--event:var(--later)">later escape when silenced (helps the escape)</span><span style="--event:var(--earlier)">earlier escape when silenced (holds the escape back)</span></div>
+  </div>
+  <div class="card" id="lesions_flyvis" hidden>
+    <h2>Lesion screen, predator seen through flyvis eyes</h2>
+    <div class="sub lsub"></div>
+    <div class="lchart" style="margin-top:12px"></div>
+    <div class="legend" style="margin-top:8px"><span style="--event:var(--later)">later escape when silenced (helps the escape)</span><span style="--event:var(--earlier)">earlier escape when silenced (holds the escape back)</span></div>
+  </div>
+
+  <div id="runs"></div>
+
+  <div class="card caveat">
+    <h2>How to read this</h2>
+    <ul>
+      <li><b>Brain → body</b> runs only through four descending-neuron channels with well-established roles: Giant Fiber (DNp01) → escape jump; MDN → backward walking; DNa02 left/right → steering; DNp09 (P9) → forward walking. Activity elsewhere is recorded but does not move the body.</li>
+      <li><b>Walking is a default.</b> This model brain is silent at rest (no spontaneous activity), so baseline exploration walking is a constant drive that the brain modulates.</li>
+      <li><b>Two ways to see the predator.</b> By default, looming = the predator's true angular expansion rate converted into a firing rate for LPLC2/LC4 on the side that sees it (an idealised oracle). In <code>_flyvis</code> runs, flyvis processes the rendered compound-eye images and modelled LPLC2/LC4 detectors read its T5 motion cells. Wide-field inhibition stops the fly's own landing flow from causing false alarms (see the two control runs). The cost is that the predator's second approach is sometimes seen too late.</li>
+      <li><b>Other senses are simplified:</b> bitter = all bitter taste neurons on while standing on the patch; heat = left/right antenna temperature; wind = Johnston's-organ wind/gravity neurons.</li>
+      <li><b>Nerve cord (<code>_vnc</code> runs).</b> Brain DN rates are copied onto the same DN types in the MANC rate model (Pugliese et al. 2025). The jump is decided there, by TTMn, through an added GF→TTMn electrical synapse (missing from the chemical connectome). Walking still comes from a CPG controller, because at published settings the cord gives tonic rather than rhythmic leg output. The heatmaps show what the leg motor neurons do.</li>
+      <li><b>Not modelled:</b> learning and neuromodulation. The jump is a short uniform push on the body because flygym 1.x cannot fly.</li>
+    </ul>
+  </div>
+</div></div>
+<div class="tip" id="tip"></div>
+<script>
+const DATA = __DATA__;
+const RUNS = DATA.runs;
+const LAYERS = [["sensory","Sensory neurons"],["visual_projection","Visual projection"],["central","Central brain"],["descending","Descending → body"],["motor","Motor neurons"]];
+const DESC = {
+  loom: "Predator swoops in from the left",
+  loom_front: "Predator approaches head-on",
+  loom_no_DNp01: "Predator from the left, Giant Fiber (DNp01) silenced",
+  loom_no_LPLC2: "Predator from the left, LPLC2 looming detectors silenced",
+  loom_flyvis: "Predator from the left, seen through flyvis compound eyes",
+  loom_vnc: "Predator from the left, brain → MANC nerve cord in the loop",
+  loom_vnc_flyvis: "Predator from the left, flyvis eyes + brain + MANC nerve cord",
+  loom_flight: "Predator from the left; after the Giant Fiber fires, the fly really flies (flybody)",
+  feed_threat: "Predator attacks while the fly feeds on sugar",
+  odor_A: "Walk through odor A (naive)", "odor_A_trained_A-PPL1": "Walk through odor A after A was paired with punishment",
+  odor_B: "Walk through odor B (naive)", "odor_B_trained_A-PPL1": "Walk through odor B after A was paired with punishment",
+  loom_static_flyvis: "Control: predator never launches (flyvis eyes); any takeoff = false alarm",
+  jump_control_flyvis: "Control: jump forced at 300 ms, static predator (flyvis eyes); later takeoffs = false alarms",
+  bitter: "Fly walks over a bitter patch",
+  sugar: "Fly walks onto a sugar patch",
+  food_choice: "Sugar+bitter patch first, clean sugar further on",
+  heat: "Hot spot ahead-right",
+  wind: "Wind gust 300–600 ms",
+};
+const tip = document.getElementById("tip");
+function showTip(e, html) { tip.innerHTML = html; tip.style.display = "block";
+  tip.style.left = Math.min(e.clientX + 14, innerWidth - 220) + "px"; tip.style.top = (e.clientY + 14) + "px"; }
+function hideTip() { tip.style.display = "none"; }
+const NS = "http://www.w3.org/2000/svg";
+function el(tag, attrs = {}, parent) { const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]); if (parent) parent.appendChild(e); return e; }
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c])); }
+
+function events(r) {
+  const ev = [{t: r.onset, kind: "onset", label: "first stimulus"}];
+  r.outcome.takeoffs.forEach(t => ev.push({t, kind: "takeoff", label: "Giant Fiber → takeoff"}));
+  if (r.outcome.caught != null) ev.push({t: r.outcome.caught, kind: "caught", label: "caught"});
+  return ev;
+}
+
+// Small multiples: active neurons per 10 ms bin, one panel per brain layer, shared x.
+function layerChart(host, r) {
+  const W = 560, rowH = 58, padL = 150, padR = 12, padT = 6, axisH = 22;
+  const H = padT + rowH * LAYERS.length + axisH;
+  const svg = el("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%", role: "img",
+    "aria-label": "Active neurons per 10 ms in each brain layer"}, host);
+  const n = r.layer_ts.sensory.length, tMax = n * r.bin_ms;
+  const x = t => padL + (t / tMax) * (W - padL - padR);
+  const evs = events(r);
+  LAYERS.forEach(([key, label], i) => {
+    const ys = r.layer_ts[key], top = padT + i * rowH, h = rowH - 16;
+    const m = Math.max(1, ...ys), y = v => top + h - (v / m) * h;
+    el("line", {x1: padL, x2: W - padR, y1: top + h, y2: top + h, stroke: "var(--grid)"}, svg);
+    const t1 = el("text", {x: padL - 10, y: top + h / 2, "text-anchor": "end", "dominant-baseline": "middle"}, svg);
+    t1.textContent = label;
+    const t2 = el("text", {x: padL - 10, y: top + h / 2 + 13, "text-anchor": "end", "dominant-baseline": "middle", style: "font-size:10px"}, svg);
+    t2.textContent = `peak ${m}`;
+    let d = "", a = `M${x(0)},${top + h}`;
+    ys.forEach((v, j) => { const px = x((j + 0.5) * r.bin_ms); d += (j ? "L" : "M") + px + "," + y(v); a += `L${px},${y(v)}`; });
+    a += `L${x(tMax)},${top + h}Z`;
+    el("path", {d: a, fill: "var(--series-1)", "fill-opacity": 0.12, stroke: "none"}, svg);
+    el("path", {d, fill: "none", stroke: "var(--series-1)", "stroke-width": 2, "stroke-linejoin": "round"}, svg);
+  });
+  evs.forEach(e => {
+    el("line", {x1: x(e.t), x2: x(e.t), y1: padT, y2: padT + rowH * LAYERS.length - 16,
+      stroke: e.kind === "caught" ? "var(--critical)" : e.kind === "onset" ? "var(--onset)" : "var(--event)",
+      "stroke-width": e.kind === "onset" ? 1.5 : 1.5, "stroke-dasharray": e.kind === "onset" ? "4 3" : "none", opacity: 0.8}, svg);
+  });
+  const axY = padT + rowH * LAYERS.length - 4;
+  for (let t = 0; t <= tMax + 1; t += 250) {
+    const tx = el("text", {x: x(t), y: axY + 12, "text-anchor": "middle"}, svg); tx.textContent = t + " ms";
+  }
+  // hover: crosshair + values for all layers
+  const cross = el("line", {y1: padT, y2: axY - 12, stroke: "var(--text-secondary)", "stroke-width": 1, visibility: "hidden"}, svg);
+  const hit = el("rect", {x: padL, y: padT, width: W - padL - padR, height: axY - padT, fill: "transparent"}, svg);
+  hit.addEventListener("mousemove", ev => {
+    const b = svg.getBoundingClientRect(), sx = (ev.clientX - b.left) * W / b.width;
+    const j = Math.max(0, Math.min(n - 1, Math.floor((sx - padL) / (W - padL - padR) * n)));
+    const px = x((j + 0.5) * r.bin_ms); cross.setAttribute("x1", px); cross.setAttribute("x2", px); cross.setAttribute("visibility", "visible");
+    const near = evs.filter(e => Math.abs(e.t - (j + 0.5) * r.bin_ms) <= r.bin_ms).map(e => `<div><b>${esc(e.label)}</b> @ ${e.t.toFixed(0)} ms</div>`).join("");
+    showTip(ev, `<div><b>${(j * r.bin_ms).toFixed(0)}–${((j + 1) * r.bin_ms).toFixed(0)} ms</b> · active neurons</div>` +
+      LAYERS.map(([k, l]) => `<div>${esc(l)}: <b>${r.layer_ts[k][j]}</b></div>`).join("") + near);
+  });
+  hit.addEventListener("mouseleave", () => { hideTip(); cross.setAttribute("visibility", "hidden"); });
+  const lg = document.createElement("div"); lg.className = "legend";
+  lg.innerHTML = `<span class="onset">first stimulus</span>` + (r.outcome.takeoffs.length ? `<span>Giant Fiber → takeoff</span>` : "") + (r.outcome.caught != null ? `<span class="caught">caught</span>` : "");
+  host.appendChild(lg);
+}
+
+// flyvis eyes: looming drive (Hz) into LPLC2/LC4 per eye, two series, shared axis.
+function visionChart(host, r) {
+  const v = r.vision, W = 1000, H = 200, padL = 44, padR = 110, padT = 10, padB = 24;
+  const tMax = v.t[v.t.length - 1], m = Math.max(50, ...v.L, ...v.R);
+  const x = t => padL + t / tMax * (W - padL - padR), y = val => padT + (1 - val / m) * (H - padT - padB);
+  const svg = el("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%", role: "img", "aria-label": "Looming drive into LPLC2 and LC4 per eye"}, host);
+  [0, Math.round(m / 2), Math.round(m)].forEach(g => { el("line", {x1: padL, x2: W - padR, y1: y(g), y2: y(g), stroke: "var(--grid)"}, svg);
+    const tx = el("text", {x: padL - 6, y: y(g), "text-anchor": "end", "dominant-baseline": "middle"}, svg); tx.textContent = g; });
+  for (let t = 0; t <= tMax + 1; t += 250) { const tx = el("text", {x: x(t), y: H - 6, "text-anchor": "middle"}, svg); tx.textContent = t + " ms"; }
+  events(r).forEach(e => el("line", {x1: x(e.t), x2: x(e.t), y1: padT, y2: H - padB, stroke: e.kind === "caught" ? "var(--critical)" : e.kind === "onset" ? "var(--onset)" : "var(--event)",
+    "stroke-width": 1.5, "stroke-dasharray": e.kind === "onset" ? "4 3" : "none", opacity: 0.6}, svg));
+  [["L", "left eye", "var(--series-1)"], ["R", "right eye", "var(--series-2)"]].forEach(([k, lab, col]) => {
+    let d = ""; v[k].forEach((val, i) => d += (i ? "L" : "M") + x(v.t[i]) + "," + y(val));
+    el("path", {d, fill: "none", stroke: col, "stroke-width": 2, "stroke-linejoin": "round"}, svg);
+    const iy = v[k].indexOf(Math.max(...v[k]));
+    const ly = k === "L" ? padT + 10 : padT + 28;
+    el("rect", {x: W - padR + 10, y: ly - 1, width: 16, height: 2, fill: col}, svg);
+    const tx = el("text", {x: W - padR + 32, y: ly, "dominant-baseline": "middle", style: "fill:var(--text-primary)"}, svg); tx.textContent = lab;
+  });
+  const cross = el("line", {y1: padT, y2: H - padB, stroke: "var(--text-secondary)", visibility: "hidden"}, svg);
+  const hit = el("rect", {x: padL, y: padT, width: W - padL - padR, height: H - padT - padB, fill: "transparent"}, svg);
+  hit.addEventListener("mousemove", ev => { const b = svg.getBoundingClientRect(), sx = (ev.clientX - b.left) * W / b.width;
+    const i = Math.max(0, Math.min(v.t.length - 1, Math.round((sx - padL) / (W - padL - padR) * tMax / (v.t[1] - v.t[0])) - 1));
+    cross.setAttribute("x1", x(v.t[i])); cross.setAttribute("x2", x(v.t[i])); cross.setAttribute("visibility", "visible");
+    showTip(ev, `<b>${v.t[i].toFixed(0)} ms</b><div>left eye: <b>${v.L[i]} Hz</b></div><div>right eye: <b>${v.R[i]} Hz</b></div><div>predator ${v.dist[i]} mm away</div>`); });
+  hit.addEventListener("mouseleave", () => { hideTip(); cross.setAttribute("visibility", "hidden"); });
+}
+
+// Nerve cord: heatmap of mean motor-neuron rate per leg x motor module (rows) over time.
+function vncChart(host, r) {
+  const v = r.vnc, nr = v.rows.length, nc = v.z[0].length, W = 1000, padL = 190, padR = 24, padT = 4, cellH = 10, padB = 22;
+  const H = padT + nr * cellH + padB, cw = (W - padL - padR) / nc;
+  const m = Math.max(1, ...v.z.flat());
+  const svg = el("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%", role: "img", "aria-label": "Leg motor neuron activity in the nerve cord"}, host);
+  v.z.forEach((row, i) => {
+    const [leg, mod] = v.rows[i].split("|");
+    if (i === 0 || v.rows[i - 1].split("|")[0] !== leg) {
+      const tx = el("text", {x: 4, y: padT + i * cellH + 9, style: "font-weight:600;font-size:12px"}, svg); tx.textContent = leg;
+      if (i) el("line", {x1: padL, x2: W - padR, y1: padT + i * cellH, y2: padT + i * cellH, stroke: "var(--surface-1)", "stroke-width": 2}, svg);
+    }
+    const tx = el("text", {x: padL - 6, y: padT + i * cellH + cellH - 2, "text-anchor": "end", style: "font-size:9px"}, svg); tx.textContent = mod;
+    row.forEach((val, j) => { if (val > 0.2) el("rect", {x: padL + j * cw, y: padT + i * cellH + 0.5, width: cw + 0.3, height: cellH - 1,
+      fill: "var(--series-1)", "fill-opacity": Math.min(1, 0.08 + 0.92 * Math.sqrt(val / m))}, svg); });
+  });
+  const tMax = nc * v.bin_ms;
+  for (let t = 0; t <= tMax + 1; t += 250) { const tx = el("text", {x: padL + t / v.bin_ms * cw, y: H - 6, "text-anchor": "middle"}, svg); tx.textContent = t + " ms"; }
+  events(r).forEach(e => el("line", {x1: padL + e.t / v.bin_ms * cw, x2: padL + e.t / v.bin_ms * cw, y1: padT, y2: padT + nr * cellH,
+    stroke: e.kind === "caught" ? "var(--critical)" : "var(--event)", "stroke-width": 1, "stroke-dasharray": e.kind === "onset" ? "4 3" : "none", opacity: 0.6}, svg));
+  const hit = el("rect", {x: padL, y: padT, width: W - padL - padR, height: nr * cellH, fill: "transparent"}, svg);
+  hit.addEventListener("mousemove", ev => { const b = svg.getBoundingClientRect(), sx = (ev.clientX - b.left) * W / b.width, sy = (ev.clientY - b.top) * H / b.height;
+    const j = Math.max(0, Math.min(nc - 1, Math.floor((sx - padL) / cw))), i = Math.max(0, Math.min(nr - 1, Math.floor((sy - padT) / cellH)));
+    showTip(ev, `<b>${esc(v.rows[i].replace("|", " · "))}</b><div>${j * v.bin_ms}–${(j + 1) * v.bin_ms} ms</div><div>mean motor-neuron rate <b>${v.z[i][j]} Hz</b></div>`); });
+  hit.addEventListener("mouseleave", hideTip);
+  host.insertAdjacentHTML("beforeend", `<div class="sub">Darker = higher mean rate (square-root scale, max ${m.toFixed(0)} Hz). Each row is one leg × motor module (MANC labels).</div>`);
+}
+
+// Top-down trajectory.
+function trajChart(host, r) {
+  const W = 560, H = 240, pad = 22;
+  const xs = r.traj.map(p => p.x), ys = r.traj.map(p => p.y);
+  let x0 = Math.min(...xs, -2), x1 = Math.max(...xs, 2), y0 = Math.min(...ys, -2), y1 = Math.max(...ys, 2);
+  const s = Math.min((W - 2 * pad) / (x1 - x0), (H - 2 * pad) / (y1 - y0));
+  const X = v => pad + (v - x0) * s, Y = v => H - pad - (v - y0) * s;
+  const svg = el("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%", role: "img", "aria-label": "Fly path seen from above"}, host);
+  let d = ""; r.traj.forEach((p, i) => d += (i ? "L" : "M") + X(p.x) + "," + Y(p.y));
+  el("path", {d, fill: "none", stroke: "var(--series-1)", "stroke-width": 2, "stroke-linejoin": "round"}, svg);
+  el("circle", {cx: X(xs[0]), cy: Y(ys[0]), r: 4, fill: "var(--surface-1)", stroke: "var(--series-1)", "stroke-width": 2}, svg);
+  const last = r.traj[r.traj.length - 1];
+  el("circle", {cx: X(last.x), cy: Y(last.y), r: 5, fill: r.outcome.caught != null ? "var(--critical)" : "var(--series-1)", stroke: "var(--surface-1)", "stroke-width": 2}, svg);
+  r.traj.forEach(p => {
+    const c = el("circle", {cx: X(p.x), cy: Y(p.y), r: 6, fill: "transparent"}, svg);
+    c.addEventListener("mousemove", ev => showTip(ev, `<b>${p.t_ms.toFixed(0)} ms</b><div>${esc(p.mode)}</div><div>(${p.x.toFixed(1)}, ${p.y.toFixed(1)}) mm</div>`));
+    c.addEventListener("mouseleave", hideTip);
+  });
+  const t = el("text", {x: pad, y: 14}, svg); t.textContent = "path from above (mm) · ○ start  ● end";
+  const sb = el("line", {x1: W - pad - 5 * s, x2: W - pad, y1: H - 8, y2: H - 8, stroke: "var(--text-secondary)", "stroke-width": 2}, svg);
+  const st = el("text", {x: W - pad - 2.5 * s, y: H - 12, "text-anchor": "middle"}, svg); st.textContent = "5 mm";
+}
+
+function cascadeTable(host, r) {
+  const maxS = Math.max(1, ...r.cascade.map(c => c.spikes));
+  host.innerHTML = `<table><thead><tr><th class="num">First spike</th><th>Cell type</th><th>Layer</th><th class="num">Neurons</th><th>Spikes</th></tr></thead><tbody>` +
+    r.cascade.map(c => `<tr><td class="num">+${c.first_ms.toFixed(0)} ms</td><td><b>${esc(c.cell_type)}</b></td><td class="sub">${esc(c.layer.replace("_", " "))}</td><td class="num">${c.neurons}</td>
+      <td><span class="bar" style="width:${Math.max(2, 140 * c.spikes / maxS)}px"></span> <span class="sub">${c.spikes}</span></td></tr>`).join("") + `</tbody></table>`;
+}
+
+function gfTable(host, r) {
+  host.innerHTML = `<table><thead><tr><th>Presynaptic cell type</th><th class="num">Neurons</th><th class="num">Net synapses onto GF</th><th class="num">Fired in this run</th><th class="num">Spikes</th></tr></thead><tbody>` +
+    r.gf_inputs.map(g => `<tr><td><b>${esc(g.cell_type)}</b></td><td class="num">${g.neurons}</td><td class="num">${g.weight > 0 ? "+" : ""}${g.weight}</td><td class="num">${g.active}</td><td class="num">${g.spikes}</td></tr>`).join("") + `</tbody></table>
+    <p class="sub">Positive = excitatory, negative = inhibitory (synapse count × predicted transmitter sign). Both Giant Fibers combined.</p>`;
+}
+
+const tb = document.querySelector("#outcomes tbody"), runsEl = document.getElementById("runs"), nav = document.getElementById("nav");
+const order = ["loom", "loom_flight", "loom_front", "loom_no_LPLC2", "loom_no_DNp01", "loom_flyvis", "loom_vnc", "loom_vnc_flyvis", "loom_static_flyvis", "jump_control_flyvis", "sugar", "food_choice", "bitter", "heat", "wind"];
+
+// ---- validation table
+if (DATA.validation) {
+  const v = DATA.validation, card = document.getElementById("validation"); card.hidden = false;
+  const npass = v.filter(r => r.passed).length;
+  card.querySelector(".sub").insertAdjacentHTML("beforeend", ` <b>${npass}/${v.length} passed.</b>`);
+  card.querySelector(".vtable").innerHTML = `<table><thead><tr><th>Test</th><th>Readout</th><th>Expected</th><th class="num">Model rate</th><th>Result</th><th>Evidence</th></tr></thead><tbody>` +
+    v.map(r => `<tr><td><b>${esc(r.test)}</b></td><td class="sub">${esc(r.readout)}</td><td>${esc(r.expected)}</td><td class="num">${r.rate_hz.toFixed(1)} ± ${r.sd_hz.toFixed(1)} Hz</td>
+      <td><span class="tag ${r.passed ? "ok" : "bad"}">${r.passed ? "✓ pass" : "✕ fail"}</span></td><td class="sub">${esc(r.reference)}</td></tr>`).join("") + `</tbody></table>`;
+}
+
+// ---- lesion screen: diverging bars of first-escape delay vs intact
+function drawLesions(L, card, eyes) {
+  card.hidden = false;
+  card.querySelector(".lsub").innerHTML = eyes + `Each named cell type that fired during the attack was silenced and the predator attack re-run (${L.seeds} seeds each, same seeds as intact). Bars show how much the first escape moved versus the intact fly (${L.intact_ms.toFixed(0)} ± ${L.intact_sd.toFixed(0)} ms). Seed-to-seed spread is ~${L.intact_sd.toFixed(0)} ms, so treat shifts below that as noise. Cell types with no effect are listed below the chart.`;
+  const rows = L.rows.filter(r => r.lesion !== "intact");
+  const base = (L.rows.find(r => r.lesion === "intact") || {caught_frac: 0}).caught_frac;
+  const n = r => Math.round(r.caught_frac * r.seeds);
+  const worse = r => r.caught_frac > base + 1e-6;              // caught more often than the intact fly
+  const took = r => Number.isFinite(r.first_takeoff_ms);
+  const caught = rows.filter(r => !took(r));                      // never took off
+  const moved = rows.filter(r => took(r) && (Math.abs(r.delay_ms) >= 1 || worse(r))).sort((a, b) => b.delay_ms - a.delay_ms || b.caught_frac - a.caught_frac);
+  const none = rows.filter(r => took(r) && Math.abs(r.delay_ms) < 1 && !worse(r)).map(r => r.lesion);
+  const W = 820, rowH = 24, padL = 110, padR = 230, padT = 8;
+  const H = padT + rowH * (caught.length + moved.length) + 28;
+  const svg = el("svg", {viewBox: `0 0 ${W} ${H}`, width: "100%", role: "img", "aria-label": "Shift in first escape time per silenced cell type"}, card.querySelector(".lchart"));
+  const m = Math.max(...moved.map(r => Math.abs(r.delay_ms)), 1);
+  const neg = Math.max(0, ...moved.map(r => -r.delay_ms)), pos = Math.max(0, ...moved.map(r => r.delay_ms));
+  const gap = 56;   // room for labels left of the negative bars
+  const span = W - padL - padR - gap, zx = padL + gap + span * (neg / (neg + pos || 1));
+  const sc = v => v * span / (neg + pos || 1);
+  let y = padT;
+  caught.forEach(r => {
+    const t = el("text", {x: padL - 10, y: y + rowH / 2, "text-anchor": "end", "dominant-baseline": "middle", style: "font-weight:600;fill:var(--text-primary)"}, svg); t.textContent = r.lesion;
+    const c = el("text", {x: zx + 6, y: y + rowH / 2, "dominant-baseline": "middle", style: "fill:var(--critical);font-weight:600"}, svg);
+    c.textContent = `✕ no escape — caught in ${n(r)}/${r.seeds} runs`;
+    y += rowH;
+  });
+  moved.forEach(r => {
+    const t = el("text", {x: padL - 10, y: y + rowH / 2, "text-anchor": "end", "dominant-baseline": "middle", style: "fill:var(--text-primary)"}, svg); t.textContent = r.lesion;
+    const w = Math.max(2, Math.abs(sc(r.delay_ms))), bx = r.delay_ms >= 0 ? zx + 1 : zx - 1 - w;
+    const bar = el("rect", {x: bx, y: y + 5, width: w, height: rowH - 10, rx: 3, fill: r.delay_ms >= 0 ? "var(--later)" : "var(--earlier)"}, svg);
+    const lab = el("text", {x: r.delay_ms >= 0 ? bx + w + 6 : bx - 6, y: y + rowH / 2, "text-anchor": r.delay_ms >= 0 ? "start" : "end", "dominant-baseline": "middle"}, svg);
+    const note = worse(r) ? `caught ${n(r)}/${r.seeds} (intact ${Math.round(base * r.seeds)}/${r.seeds})` : "";
+    lab.textContent = `${r.delay_ms > 0 ? "+" : ""}${r.delay_ms.toFixed(0)} ms` + (note && r.delay_ms >= 0 ? ` · ${note}` : "");
+    if (note) {
+      lab.setAttribute("style", "fill:var(--critical)");
+      if (r.delay_ms < 0) { const t2 = el("text", {x: zx + 6, y: y + rowH / 2, "dominant-baseline": "middle", style: "fill:var(--critical)"}, svg); t2.textContent = note; }
+    }
+    const hit = el("rect", {x: padL, y, width: W - padL, height: rowH, fill: "transparent"}, svg);
+    hit.addEventListener("mousemove", ev => showTip(ev, `<b>${esc(r.lesion)} silenced</b><div>first escape ${r.first_takeoff_ms.toFixed(0)} ms (${r.delay_ms > 0 ? "+" : ""}${r.delay_ms.toFixed(0)} ms)</div><div>escapes per run: ${r.escapes.toFixed(1)}</div>`));
+    hit.addEventListener("mouseleave", hideTip);
+    y += rowH;
+  });
+  el("line", {x1: zx, x2: zx, y1: padT, y2: y, stroke: "var(--text-secondary)", "stroke-width": 1}, svg);
+  const zl = el("text", {x: zx, y: y + 16, "text-anchor": "middle"}, svg); zl.textContent = "intact";
+  card.querySelector(".lchart").insertAdjacentHTML("beforeend", `<p class="sub">No effect (${none.length}): ${none.map(esc).join(", ")}</p>`);
+}
+function md(t) {   // tiny markdown: headings, bold, italics, code, bullets
+  return esc(t).replace(/^### (.*)$/gm, "<h4>$1</h4>").replace(/^## (.*)$/gm, "<h3>$1</h3>").replace(/^# (.*)$/gm, "<h3>$1</h3>")
+    .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\*(.+?)\*/g, "<i>$1</i>").replace(/`(.+?)`/g, "<code>$1</code>")
+    .replace(/^_(.+)_$/gm, "<i>$1</i>")
+    .replace(/^- (.*)$/gm, "<li>$1</li>").replace(/(<li>.*<\/li>\n?)+/g, m => `<ul>${m}</ul>`).replace(/(^\|.*\|[ \t]*(\n|$))+/gm,m=>"<table class=\"mdt\">"+m.trim().split("\n").filter(r=>!/^\|[\s:|-]+\|\s*$/.test(r)).map((r,i)=>"<tr>"+r.trim().slice(1,-1).split("|").map(c=>i?`<td>${c.trim()}</td>`:`<th>${c.trim()}</th>`).join("")+"</tr>").join("")+"</table>\n")
+    .replace(/(<\/h[34]>|<\/ul>|<\/table>)\n+/g, "$1").replace(/\n+(<h[34]>|<ul>|<table)/g, "$1").replace(/\n\n+/g, "<br><br>");
+}
+if (DATA.scientist && DATA.scientist.length) {
+  const card = document.getElementById("scientist"); card.hidden = false;
+  DATA.scientist.forEach((s, i) => card.querySelector(".sci").insertAdjacentHTML("beforeend",
+    `<div style="border-top:1px solid var(--grid);margin-top:14px;padding-top:6px"><div class="sub">Investigation ${i + 1} · ${esc(s.id)} · ${s.experiments} closed-loop experiments</div>${md(s.summary_md)}` +
+    (s.review_md ? `<div style="background:var(--surface-0);border-radius:8px;padding:10px 14px;margin-top:10px">${md(s.review_md)}</div>` : "") + `</div>`));
+}
+if (DATA.lesions) drawLesions(DATA.lesions, document.getElementById("lesions"), "Looming input from the geometric rule (the predator's true angular expansion). ");
+if (DATA.lesions_flyvis) drawLesions(DATA.lesions_flyvis, document.getElementById("lesions_flyvis"),
+  "Looming input from flyvis compound eyes + modelled LPLC2/LC4 detectors, so lesions of visual cell types act on the brain side only (the eye model is not lesioned). ");
+RUNS.sort((a, b) => (order.indexOf(a.name) + 99) % 99 - (order.indexOf(b.name) + 99) % 99);
+RUNS.forEach(r => {
+  const bad = r.outcome.caught != null, esc_ = r.outcome.takeoffs.length > 0;
+  tb.insertAdjacentHTML("beforeend", `<tr><td><a href="#${r.name}" style="color:inherit"><b>${esc(r.name)}</b></a></td><td>${esc(DESC[r.name] || r.name)}</td>
+    <td><span class="tag ${bad ? "bad" : esc_ ? "ok" : ""}">${bad ? "✕" : esc_ ? "✓" : "–"} ${esc(r.outcome_text)}</span></td><td class="num">${r.outcome.total_active.toLocaleString()}</td></tr>`);
+  nav.insertAdjacentHTML("beforeend", `<a href="#${r.name}">${esc(r.name)}</a>`);
+  const card = document.createElement("div"); card.className = "card"; card.id = r.name;
+  card.innerHTML = `<h2>${esc(DESC[r.name] || r.name)}</h2><div class="sub">${esc(r.outcome_text)} · ${r.outcome.total_active.toLocaleString()} distinct neurons fired · simulated ${r.meta.duration}s in ${r.meta.wall_s.toFixed(0)}s</div>
+    <div class="grid2"><div><h3>Body</h3>${r.video ? `<video src="${r.video}" controls muted loop playsinline preload="metadata"></video><div class="sub">${r.flight ? "Played at 0.1× real time. After the Giant Fiber takeoff the fly flies a flybody escape flight, replayed on this body in the same scene" : "Played at 0.1× real time"}</div>` : ""}<div class="traj" style="margin-top:12px"></div></div>
+    <div><h3>Brain activity by layer (active neurons / 10 ms)</h3><div class="layers"></div></div></div>
+    <h3>Activation cascade: top 25 cell types by spikes, ordered by latency after the first stimulus</h3><div class="casc"></div>
+    ${r.vision ? `<h3>Eyes (flyvis): looming drive into LPLC2/LC4, from the T5 motion pathway</h3><div class="vis"></div>` : ""}
+    ${r.vnc ? `<h3>Nerve cord (MANC): leg motor neurons driven by the brain's descending neurons</h3><div class="vnc"></div>` : ""}
+    ${r.gf_inputs ? `<h3>Strongest connectome inputs to the Giant Fiber</h3><div class="gf"></div>` : ""}`;
+  runsEl.appendChild(card);
+  trajChart(card.querySelector(".traj"), r);
+  layerChart(card.querySelector(".layers"), r);
+  cascadeTable(card.querySelector(".casc"), r);
+  if (r.gf_inputs) gfTable(card.querySelector(".gf"), r);
+  if (r.vision) visionChart(card.querySelector(".vis"), r);
+  if (r.vnc) vncChart(card.querySelector(".vnc"), r);
+});
+</script>
+</body>
+</html>

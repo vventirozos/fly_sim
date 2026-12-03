@@ -1,0 +1,9 @@
+# flight venv (ext/flybody-venv), Python 3.11; plus: uv pip install -e ext/flybody --no-deps
+mujoco==4.1.0
+dm-control==1.0.53
+numpy==1.26.4
+tensorflow==2.18.1
+tensorflow-probability==0.25.0
+tf-keras==2.18.0
+h5py==3.16.0
+mediapy==1.2.7

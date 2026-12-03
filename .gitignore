@@ -1,0 +1,22 @@
+# environments
+.venv/
+ext/flybody-venv/
+ext/vnc-venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# third-party code and data (see README, "Setup")
+fly-brain/
+ext/flybody/
+ext/vnc/
+ext/flybody-data/
+annotations/
+
+# generated
+cache/
+results/
+scratch/
+logs/
+report.html
+results_probe.csv
