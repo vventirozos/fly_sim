@@ -122,7 +122,7 @@ def load_experiments(wd):
         exps.append(dict(scenario=cond, base_scenario=e["scenario"], manipulation=e["manipulation"], silence=sil,
                          activate=act, seeds=e["seeds"], result=e["result"], baseline=e.get("intact_baseline"),
                          change=e.get("change_vs_intact"), train=a.get("train") or [], hunger=a.get("hunger"),
-                         vnc=bool(a.get("nerve_cord")), vision=a.get("eyes") or "geom",
+                         vnc=bool(a.get("nerve_cord")), vision=a.get("eyes") or "geom", retino=bool(a.get("retinotopy")),
                          flight=e.get("flight_after_takeoff")))
     # every scenario needs an intact row; the tool caches it, so read it from the baseline if not run directly
     for sc in sorted({e["scenario"] for e in exps}):
@@ -132,7 +132,7 @@ def load_experiments(wd):
             if cache.exists():
                 exps.insert(0, dict(scenario=sc, base_scenario=sc, manipulation="intact", silence=[], activate={},
                                     seeds=b["seeds"] if b else 3, result=json.loads(cache.read_text()), baseline=None,
-                                    change=None, train=[], hunger=None, vnc=False, vision="geom", flight=None))
+                                    change=None, train=[], hunger=None, vnc=False, vision="geom", retino=False, flight=None))
     return exps
 
 
@@ -178,7 +178,7 @@ def _render(job):
     with contextlib.redirect_stdout(io.StringIO()):
         fw.run(job["scenario"], video=True, silence=tuple(job["silence"]), seed=0, outdir=job["outdir"],
                activate=job["activate"] or None, train=job["train"] or None, hunger=job["hunger"],
-               vnc=job["vnc"], vision=job["vision"], flight=flight)
+               vnc=job["vnc"], vision=job["vision"], flight=flight, retinotopy=job["retino"])
     return job["outdir"]
 
 
@@ -189,7 +189,7 @@ def render_videos(wd, picks):
         e["video"] = out / "video.mp4"
         if not e["video"].exists():
             jobs.append(dict(scenario=e["base_scenario"], silence=e["silence"], activate=e["activate"],
-                             train=e["train"], hunger=e["hunger"], vnc=e["vnc"], vision=e["vision"],
+                             train=e["train"], hunger=e["hunger"], vnc=e["vnc"], vision=e["vision"], retino=e["retino"],
                              flight=e["flight"], outdir=str(out)))
     if jobs:
         with ProcessPoolExecutor(min(len(jobs), 4)) as ex:

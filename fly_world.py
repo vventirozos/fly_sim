@@ -98,6 +98,7 @@ ESC_TYPES = ["DNp02", "DNp04", "DNp05", "DNp11"]
 MOTOR = {
     "ESC_L": _ids(_ct.isin(ESC_TYPES) & (ANN.side == "left")),
     "ESC_R": _ids(_ct.isin(ESC_TYPES) & (ANN.side == "right")),
+    "DNp02": _ids(_ct == "DNp02"), "DNp11": _ids(_ct == "DNp11"),   # front / back of the threat (--retinotopy)
     "GF_L": _ids((_ct == "DNp01") & (ANN.side == "left")),    # Giant Fiber -> escape takeoff
     "GF_R": _ids((_ct == "DNp01") & (ANN.side == "right")),
     "MDN_L": _ids((_ct == "MDN") & (ANN.side == "left")),     # moonwalker -> backward walking
@@ -132,6 +133,17 @@ JUMP = dict(speed_mm_s=300.0, duration_ms=5.0, away=0.6, up=0.8, recover_ms=150.
 # flight: "brain" (default) or "geometry" (away from the predator's true position, the old rule).
 # hop: the hop-and-land jump without --flight keeps "geometry", so the earlier control results still hold.
 ESCAPE = dict(tau_ms=50.0, min_hz=1.0, flight="brain", hop="geometry")
+# --retinotopy: each LPLC2 / LC4 neuron is driven according to where it looks (retino.py), instead of
+# one rate per eye: rate = looming drive x exp(-(angle between the predator and the neuron's place)^2 /
+# (2 sigma^2)), azimuth only. The brain can then tell front from back: the LC4 that look backward connect
+# more to DNp11, those that look forward to DNp02 (Dombrovski et al. 2023; the gradient is in the
+# connectome). Escape direction in this mode:
+#     fb = (DNp11 - DNp02) / (DNp11 + DNp02 + fb_half_hz)      +1 = threat behind, -1 = threat in front
+#          (the Giant Fiber fires after only 0-2 spikes of these neurons, so the evidence is graded:
+#           fb_half_hz is the smoothed rate at which the brain is half sure; tuned on the 25 test runs)
+#     threat = cos(phi) x forward + sin(phi) x asym x left,   phi = side_deg x (1 + fb);   escape = -threat
+#          (side_deg = 75: in the open-loop probe fb crosses 0 for a threat at about 75 deg, tools/fb_probe.py)
+RETINO = dict(sigma_deg=30.0, fb_half_hz=10.0, side_deg=75.0)
 # MN9 -> feeding. MN9 is the proboscis motor neuron (it is in the brain model). Its smoothed
 # rate sets proboscis extension. Stopping to feed above stop_hz is an ASSUMPTION of this
 # readout (real flies stop when tarsi touch sugar, via circuits not modelled here).
@@ -245,6 +257,7 @@ def senses(scenario, arena, obs, state):
                 sig[f"vis_exp_{eye}"] = state["vis"][f"exp_{eye}"]
         else:                   # geometric rule from the predator's angular expansion rate
             drive = float(np.clip(dtheta / 1000.0 * 200.0, 0, 200)) if theta > 10 else 0.0
+            sig["loom_drive"] = drive
             wl = np.clip(0.5 + az / 60.0, 0, 1)        # frontal objects seen by both eyes
             rates["loom_L"], rates["loom_R"] = drive * wl, drive * (1 - wl)
         sig.update(theta_deg=theta, dtheta_deg_s=dtheta, azimuth_deg=az)
@@ -320,7 +333,16 @@ def brain_away(state, fwd):
         return None, 0.0
     asym = (l - r) / (l + r)
     left = np.array([-fwd[1], fwd[0]])
-    v = -(1.0 - abs(asym)) * np.asarray(fwd) - asym * left
+    if state.get("retino"):
+        ant, post = state.get("fb", (0.0, 0.0))
+        fb = (post - ant) / (post + ant + RETINO["fb_half_hz"])     # few spikes = weak evidence = "at the side"
+        state["fb_index"] = float(fb)
+        phi = np.radians(RETINO["side_deg"] * (1 + fb))
+        v = -(np.cos(phi) * np.asarray(fwd) + np.sin(phi) * asym * left)
+        if np.linalg.norm(v) < 0.2:                 # threat on the midline with no side: straight back / ahead
+            v = np.asarray(fwd) * (1.0 if fb > 0 else -1.0)
+    else:
+        v = -(1.0 - abs(asym)) * np.asarray(fwd) - asym * left
     return v / (np.linalg.norm(v) + 1e-9), float(asym)
 
 
@@ -352,7 +374,8 @@ SCENARIOS = {
     # the same attack from the right, and from behind (tests the brain's choice of escape direction)
     "loom_right": dict(duration=1.2, predator=dict(start=(6.0, -18.0, 5.0), radius=1.5, speed=45.0,
                                                    launch_s=0.3, commit_mm=6.0)),
-    "loom_behind": dict(duration=1.2, predator=dict(start=(-18.0, 3.0, 5.0), radius=1.5, speed=45.0,
+    # (from the rear left: straight behind is a blind spot, no looming neuron looks there)
+    "loom_behind": dict(duration=1.2, predator=dict(start=(-14.0, 12.0, 5.0), radius=1.5, speed=45.0,
                                                     launch_s=0.3, commit_mm=6.0)),
     # food patches: legs on a patch drive the listed taste neurons (Hz)
     "bitter": dict(duration=1.5, camera="camera_right_front", food=[dict(center=(5.0, 0.0), radius=3.0, tastes={"bitter": 150.0})]),
@@ -369,19 +392,20 @@ SCENARIOS = {
 
 
 def run_tag(name, silence=(), seed=0, vnc=False, vision="geom", activate=None, train=None, flight=False,
-            hunger=1.0, meal_ms=None):
+            hunger=1.0, meal_ms=None, retinotopy=False):
     """Folder name of a run: everything that changes the result is in it, so runs never overwrite
     each other (seed 0 and the defaults are left out)."""
     return name + ("_no_" + "_".join(silence) if silence else "") + \
         ("_act_" + "_".join(f"{k}@{v:g}" for k, v in sorted(activate.items())) if activate else "") + \
         ("_trained_" + "_".join(t.replace(":", "-") for t in train) if train else "") + \
         (f"_hunger{hunger:g}" if hunger != 1.0 else "") + (f"_meal{meal_ms:g}" if meal_ms else "") + \
+        ("_retino" if retinotopy else "") + \
         ("_flight" if flight else "") + ("_vnc" if vnc else "") + ("_flyvis" if vision == "flyvis" else "") + \
         (f"_s{seed}" if seed else "")
 
 
 def run(name, duration=None, video=True, silence=(), seed=0, outdir=None, vnc=False, vision="geom",
-        activate=None, train=None, flight=False, hunger=None, meal_ms=None):
+        activate=None, train=None, flight=False, hunger=None, meal_ms=None, retinotopy=False):
     """activate: {cell_type: Hz} -- tonic Poisson drive on top of the senses (optogenetic-style).
     hunger: 0 (sated) .. 1 (starved, default); meal_ms: ms of feeding that takes hunger from 1 to 0."""
     sc = dict(SCENARIOS[name])
@@ -393,7 +417,10 @@ def run(name, duration=None, video=True, silence=(), seed=0, outdir=None, vnc=Fa
     for typ in list(silence) + list(activate or {}):
         group_ids(typ)                       # raises on an unknown name, before anything is written
     tag = run_tag(name, silence, seed, vnc, vision, activate, train, flight,          # scenario defaults are not in the name
-                  hunger if hunger != sc.get("hunger", 1.0) else 1.0, meal_ms if meal_ms != sc.get("meal_ms") else None)
+                  hunger if hunger != sc.get("hunger", 1.0) else 1.0, meal_ms if meal_ms != sc.get("meal_ms") else None,
+                  retinotopy)
+    if retinotopy and vision != "geom":
+        raise ValueError("--retinotopy works with the geometric eyes only (not yet with flyvis)")
     out = Path(outdir or ROOT / "results" / tag)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -456,7 +483,16 @@ def run(name, duration=None, video=True, silence=(), seed=0, outdir=None, vnc=Fa
     fly_bodies = np.array([b for b in range(m.nbody) if m.id2name(b, "body").startswith(f"{fly.name}/")])
     body_mass = m.body_mass[fly_bodies][:, None]
     jump_steps_left = 0
-    state = {"t": 0.0, "hunger": hunger}
+    state = {"t": 0.0, "hunger": hunger, "retino": bool(retinotopy)}
+    rf = None
+    if retinotopy:                       # per-neuron place in the visual field (azimuth in its own eye)
+        from retino import loom_map
+        lm = loom_map()
+        rf = {}
+        for eye, side in (("L", "left"), ("R", "right")):
+            g = lm[lm.side == side]
+            ix = np.array([brain.id2i[f] for f in g.index if f in brain.id2i])
+            rf[eye] = (ix, g.az_deg.reindex([f for f in g.index if f in brain.id2i]).to_numpy(float))
     eyes = None
     if vision == "flyvis":
         from vision import FlyvisEyes
@@ -522,6 +558,11 @@ def run(name, duration=None, video=True, silence=(), seed=0, outdir=None, vnc=Fa
         rates["bitter"] *= 1.0 + HUNGER["bitter_fed"] * (1.0 - state["hunger"])
         for k, hz in rates.items():
             brain.set_rate(sens_idx[k], hz)
+        if rf is not None and "loom_drive" in sig:     # each looming neuron by where it looks
+            for eye, sgn in (("L", 1.0), ("R", -1.0)):
+                ix, az_n = rf[eye]
+                d = sgn * sig["azimuth_deg"] - az_n          # predator azimuth in this eye minus the neuron's
+                brain.rates[ix] = sig["loom_drive"] * np.exp(-d * d / (2 * RETINO["sigma_deg"] ** 2))
         if mbody is not None:                  # MBON rates scale with odor concentration at the head
             brain.rates[mbody.mbon] = odor_mbon * min(sig.get("odor_conc", 0.0), 1.0)
         for ix, hz in act_idx.values():        # applied after the senses so it wins on overlap
@@ -551,6 +592,8 @@ def run(name, duration=None, video=True, silence=(), seed=0, outdir=None, vnc=Fa
         ke = CHUNK_MS / ESCAPE["tau_ms"]
         el, er = state.get("esc", (0.0, 0.0))
         state["esc"] = ((1 - ke) * el + ke * hz["ESC_L"], (1 - ke) * er + ke * hz["ESC_R"])
+        fa, fp = state.get("fb", (0.0, 0.0))
+        state["fb"] = ((1 - ke) * fa + ke * hz["DNp02"], (1 - ke) * fp + ke * hz["DNp11"])
         a = CHUNK_MS / FEED["ema_tau_ms"]
         state["mn9_ema"] = (1 - a) * state.get("mn9_ema", 0.0) + a * hz["MN9"]
         if sc.get("force_takeoff_ms") is not None and abs(state["t"] * 1000 - sc["force_takeoff_ms"]) < CHUNK_MS / 2:
@@ -578,7 +621,7 @@ def run(name, duration=None, video=True, silence=(), seed=0, outdir=None, vnc=Fa
                 away = true_away
             else:                                   # no direction signal at all: straight ahead
                 away, source = fwd, "none (straight ahead)"
-            esc_dir = dict(source=source, asym=round(asym, 3), esc_L_hz=round(state["esc"][0], 1),
+            esc_dir = dict(source=source, asym=round(asym, 3), front_back=round(state.get("fb_index", 0.0), 3) if retinotopy else None, esc_L_hz=round(state["esc"][0], 1),
                            esc_R_hz=round(state["esc"][1], 1),
                            brain_error_deg=None if chosen is None or true_away is None else round(_angle_deg(chosen, true_away), 1),
                            error_deg=None if true_away is None else round(_angle_deg(away, true_away), 1))
@@ -644,7 +687,7 @@ def run(name, duration=None, video=True, silence=(), seed=0, outdir=None, vnc=Fa
     spikes.to_parquet(out / "spikes.parquet")
     meta = dict(scenario=name, config=sc, duration=duration, chunk_ms=CHUNK_MS, silenced=list(silence),
                 activated=activate or {}, trained=list(train or []), seed=seed,
-                hunger=hunger, meal_ms=meal_ms, readout=READOUT, jump=JUMP, feed=FEED, end_reason=end_reason, vnc=vnc, vision=vision,
+                hunger=hunger, meal_ms=meal_ms, retinotopy=bool(retinotopy), retino=RETINO if retinotopy else None, readout=READOUT, jump=JUMP, feed=FEED, end_reason=end_reason, vnc=vnc, vision=vision,
                 vnc_cfg=VNC_CFG if vnc else None, vision_cfg=VISION_CFG if vision == "flyvis" else None,
                 caught_ms=(arena.caught_t * 1000 if getattr(arena, "caught_t", None) is not None else None),
                 takeoffs_ms=state.get("takeoffs_ms", []), escape_direction=(state.get("escape_dirs") or [None])[0],
@@ -760,6 +803,8 @@ if __name__ == "__main__":
     ap.add_argument("--flight", action="store_true", help="real escape flight with flybody after the GF fires")
     ap.add_argument("--train", nargs="*", default=[], help="ODOR:DAN, e.g. A:PPL1 (punish) or A:PAM (reward)")
     ap.add_argument("--activate", nargs="*", default=[], help="TYPE=HZ, e.g. DNp01=100 (optogenetic-style drive)")
+    ap.add_argument("--retinotopy", action="store_true",
+                    help="drive each LPLC2/LC4 neuron by where it looks; the brain then also tells front from back")
     ap.add_argument("--hunger", type=float, help="0 = sated .. 1 = starved (default 1)")
     ap.add_argument("--meal-ms", type=float, help="ms of feeding that satisfies a starved fly (default: never)")
     ap.add_argument("--vision", choices=["geom", "flyvis"], default="geom",
@@ -767,4 +812,4 @@ if __name__ == "__main__":
     a = ap.parse_args()
     act = {k: float(v) for k, v in (x.split("=") for x in a.activate)}
     run(a.scenario, a.duration, not a.no_video, tuple(a.silence), a.seed, vnc=a.vnc, vision=a.vision, activate=act,
-        train=a.train, flight=a.flight, hunger=a.hunger, meal_ms=a.meal_ms)
+        train=a.train, flight=a.flight, hunger=a.hunger, meal_ms=a.meal_ms, retinotopy=a.retinotopy)

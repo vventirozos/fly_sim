@@ -56,8 +56,8 @@ def test_unknown_cell_type_raises():
 def test_run_tags_do_not_collide():
     tags = {fw.run_tag("loom"), fw.run_tag("loom", seed=1), fw.run_tag("loom", activate={"DNp01": 100.0}),
             fw.run_tag("loom", silence=("LPLC2",)), fw.run_tag("loom", flight=True), fw.run_tag("loom", hunger=0.3),
-            fw.run_tag("loom", vnc=True), fw.run_tag("loom", vision="flyvis")}
-    assert len(tags) == 8 and fw.run_tag("loom") == "loom"
+            fw.run_tag("loom", vnc=True), fw.run_tag("loom", vision="flyvis"), fw.run_tag("loom", retinotopy=True)}
+    assert len(tags) == 9 and fw.run_tag("loom") == "loom"
 
 
 def test_cache_key_follows_the_simulator_source(monkeypatch):
@@ -94,3 +94,23 @@ def test_number_check_finds_invented_numbers():
     assert sci.check_numbers(ok, ev) == []
     bad = sci.check_numbers("Feeding fell to 412 ms.", ev)
     assert bad and bad[0]["numbers"] == ["412"]
+
+
+def test_looming_map_reproduces_the_front_back_gradient():
+    """Each LC4 gets a front-to-back place from its columnar inputs; with it, LC4 -> DNp11 synapses must
+    fall towards the front and LC4 -> DNp02 rise (Dombrovski et al. 2023)."""
+    retino = pytest.importorskip("retino")
+    if not (retino.TABLE.exists() or retino.CACHE.exists()):
+        pytest.skip("optic-lobe column table not downloaded")
+    import pandas as pd
+    from brain import load_connectome
+    lm = retino.loom_map()
+    assert len(lm) == 314 and lm.u.between(0, 1).all() and (lm.column_synapses > 20).all()
+    ids, wt = load_connectome()
+    pos = pd.Series(np.arange(len(ids)), index=ids)
+    for side in ("left", "right"):
+        g = lm[(lm.cell_type == "LC4") & (lm.side == side)]
+        src = pos.reindex(g.index).to_numpy()
+        w = {dn: np.asarray(wt[src][:, pos.reindex(fw.ANN.index[(fw._ct == dn) & (fw.ANN.side == side)]).dropna()
+                                      .astype(int).to_numpy()].sum(1)).ravel() for dn in ("DNp02", "DNp11")}
+        assert np.corrcoef(g.u, w["DNp11"])[0, 1] < -0.6 and np.corrcoef(g.u, w["DNp02"])[0, 1] > 0.3

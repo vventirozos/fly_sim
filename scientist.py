@@ -46,7 +46,7 @@ CACHE = ROOT / "results" / "scientist" / "cache"
 SCENARIOS = ["loom", "loom_front", "loom_right", "loom_behind", "feed_threat", "sugar", "sugar_meal", "bitter", "food_choice", "heat", "wind",
              "odor_A", "odor_B", "loom_static", "jump_control"]
 CONTROLS = ("loom_static", "jump_control")     # here repeated (false) takeoffs are the measure: no flight
-SIM_FILES = ["brain.py", "fly_world.py", "mb.py", "vnc.py", "vision.py", "flight.py"]
+SIM_FILES = ["brain.py", "fly_world.py", "mb.py", "vnc.py", "vision.py", "flight.py", "retino.py"]
 METRICS_VERSION = 2                             # raise when _run_one reports something new
 CHUNK_MS = 5.0
 
@@ -207,7 +207,8 @@ def _run_one(job):
     with contextlib.redirect_stdout(io.StringIO()):
         fw.run(job["scenario"], duration=job["duration"], video=False, silence=tuple(job["silence"]),
                seed=job["seed"], outdir=str(outdir), activate=job["activate"] or None, train=job["train"] or None,
-               hunger=job["hunger"], vnc=job["vnc"], vision=job["vision"], flight=job["flight"])
+               hunger=job["hunger"], vnc=job["vnc"], vision=job["vision"], flight=job["flight"],
+               retinotopy=job.get("retinotopy", False))
     m = json.loads((outdir / "meta.json").read_text())
     tl = pd.read_csv(outdir / "timeline.csv")
     ms = m.get("chunk_ms", CHUNK_MS)
@@ -310,19 +311,20 @@ def compare(res, base):
     return out or {"verdict": "no measurable change from intact"}
 
 
-def experiment_key(scenario, silence, activate, train, hunger, vnc, vision, seeds, duration):
+def experiment_key(scenario, silence, activate, train, hunger, vnc, vision, seeds, duration, retino=False):
     """(label of the manipulation, label of the condition, cache key). The cache key holds a hash of the
     simulator source, so results from an older version of the model are never reused."""
     tag = "_".join(["no_" + x for x in sorted(silence)] + [f"{k}@{v:g}" for k, v in sorted(activate.items())] +
                    ["trained_" + t.replace(":", "-") for t in train] +
                    ([f"hunger{hunger:g}"] if hunger is not None else [])) or "intact"
-    cond = scenario + ("+nerve_cord" if vnc else "") + ("+flyvis" if vision == "flyvis" else "")
+    cond = scenario + ("+nerve_cord" if vnc else "") + ("+flyvis" if vision == "flyvis" else "") + \
+        ("+retinotopy" if retino else "")
     dur = f"_d{duration:g}" if duration else ""
     return tag, cond, f"{cond}_{tag}_s{seeds}{dur}_{sim_hash()}"
 
 
 def tool_run_experiment(scenario, silence=None, activate=None, seeds=3, duration=None, train=None, hunger=None,
-                        nerve_cord=False, eyes="geom"):
+                        nerve_cord=False, eyes="geom", retinotopy=False):
     silence, activate, train = list(silence or []), dict(activate or {}), list(train or [])
     if scenario not in SCENARIOS:
         raise ValueError(f"scenario must be one of {SCENARIOS}")
@@ -338,19 +340,21 @@ def tool_run_experiment(scenario, silence=None, activate=None, seeds=3, duration
         raise ValueError("hunger must be between 0 (sated) and 1 (starved)")
     hunger = None if hunger is None else float(hunger)
     duration = None if duration is None else float(min(max(duration, 0.2), 5.0))
-    vnc, flyvis = bool(nerve_cord), eyes == "flyvis"
+    vnc, flyvis, retino = bool(nerve_cord), eyes == "flyvis", bool(retinotopy)
+    if retino and flyvis:
+        raise ValueError("retinotopy works with eyes='geom' only")
     seeds = int(min(max(seeds, 1), 3 if flyvis else 6))
     import fly_world as fw
     flight = ("predator" in fw.SCENARIOS[scenario] and scenario not in CONTROLS
               and (ROOT / "ext" / "flybody-venv" / "bin" / "python").exists())
 
     def batch(sil, act, tr, hun):
-        tag_, cond, key = experiment_key(scenario, sil, act, tr, hun, vnc, eyes, seeds, duration)
+        tag_, cond, key = experiment_key(scenario, sil, act, tr, hun, vnc, eyes, seeds, duration, retino)
         f = CACHE / f"{key}.json"
         if f.exists():
             return tag_, cond, json.loads(f.read_text()), True
         jobs = [dict(scenario=scenario, silence=sil, activate=act, train=tr, hunger=hun, vnc=vnc, vision=eyes,
-                     flight=flight, seed=s, duration=duration, outdir=str(CACHE / "runs" / f"{key}_{s}"))
+                     flight=flight, retinotopy=retino, seed=s, duration=duration, outdir=str(CACHE / "runs" / f"{key}_{s}"))
                 for s in range(seeds)]
         with ProcessPoolExecutor(min(seeds, 3 if flyvis else 6)) as ex:     # flyvis renders on the GPU: few at once
             rows = list(ex.map(_run_one, jobs))
@@ -498,6 +502,9 @@ TOOLS = [
         "hunger": {"type": "number", "description": "0 = sated .. 1 = starved (default 1)"},
         "nerve_cord": {"type": "boolean", "description": "route descending neurons through the nerve-cord "
                                                          "model; takeoff is then decided by the jump motor neuron"},
+        "retinotopy": {"type": "boolean", "description": "drive each LPLC2/LC4 neuron by where it looks in the "
+                       "visual field (from the connectome) instead of one rate per eye; the escape direction then "
+                       "also uses front/back from DNp11 versus DNp02. Later takeoffs; a predator from behind is hardly seen"},
         "eyes": {"type": "string", "enum": ["geom", "flyvis"],
                  "description": "geom (default): looming from geometry. flyvis: rendered compound eyes and a "
                                 "model optic lobe (slow, max 3 seeds)"}}, ["scenario"]),

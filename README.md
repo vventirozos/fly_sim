@@ -20,6 +20,7 @@ world ─senses─► sensory neurons ─► BRAIN ─► descending neurons ─
 | `scientist.py` | AI scientist: the local LLM (Ghost's llama-server on Eva) runs experiments through tools. |
 | `mb.py` | Mushroom body with dopamine-gated learning (hybrid rate model on FlyWire wiring). |
 | `flight.py` | flybody escape flight (own venv `ext/flybody-venv`), started by `fly_world.py --flight`. |
+| `retino.py` | Where each LPLC2 / LC4 neuron looks, from FlyWire's optic-lobe column table (`--retinotopy`). |
 | `vision.py` | flyvis (Lappalainen et al. 2024) on the fly's rendered compound eyes + LPLC2/LC4-like looming detectors built from T5 motion signals. T4/T5 preferred directions are measured on the network (`cache/flyvis_dirs.json`). |
 | `tools/` | The experiments behind the numbers in this README. Run them from the project root; they write their outputs to `scratch/`. They cover: flyvis detector fitting (`vis_record`, `vis_replay`, `vis_suppress`, `vis_seeds`, `geom_base`), nerve-cord checks (`vnc_ref` needs `ext/vnc-venv`, `vnc_scan`, `vnc_dn_effects`, `ttmn_seeds`, `gap`, `vnc_check`, `vnc_speed`) and brain-engine parity (`parity`). |
 | `run_all.sh` | All scenarios + lesions, 4 at a time (more renderers than that run the GPU out of memory). |
@@ -37,6 +38,10 @@ git clone https://github.com/eonsystemspbc/fly-brain.git
 # from https://github.com/flyconnectome/flywire_annotations (Supplemental_file1_neuron_annotations.tsv)
 
 uv venv -p 3.11 .venv && uv pip install --python .venv/bin/python -r requirements.txt
+
+# optional: optic-lobe column table, for --retinotopy
+mkdir -p ext/columns && curl -o ext/columns/column_assignment.csv.gz \
+  https://storage.googleapis.com/flywire-data/codex/data/fafb/783/column_assignment.csv.gz
 
 # optional: nerve cord (MANC rate model)
 git clone https://github.com/smpuglie/Pugliese_cpg_2025.git ext/vnc
@@ -100,12 +105,37 @@ Four descending neuron types fire only for looming on their own side. In an open
 | from the right (`loom_right`) | 3–16° |
 | while feeding (`feed_threat`) | 4–22° |
 | head-on (`loom_front`) | 6–92° |
-| from behind (`loom_behind`) | 73–161° |
+| from the rear left (`loom_behind`) | 52–72° |
 | from the left, the four types silenced | 92–111° (no signal: flies straight ahead) |
 
 - **Side: decided by the brain.** Side attacks are judged well, and silencing the four types removes the choice.
-- **Front versus back: not available.** LPLC2 and LC4 are driven as one population per eye, so the brain model cannot tell an attack from behind from one at the side. Head-on is unreliable for a second reason: the balance rests on a handful of spikes. The neuron positions in the FlyWire annotations were tested as a way to give each LPLC2/LC4 neuron a place in the visual field, so that the wiring's own front-back gradient onto DNp02/DNp11 could work. They correlate only weakly with that gradient (r = 0.3–0.5), so this needs the per-column tables of the optic lobe.
+- **Front versus back: not available in this default mode.** LPLC2 and LC4 are driven as one population per eye, so the brain cannot tell an attack from the rear from one at the side. Head-on is unreliable for a second reason: the balance rests on a handful of spikes. `--retinotopy` (next section) adds front and back.
 - **The hop-and-land jump** (runs without `--flight`) still jumps away from the predator's true position, so the earlier control results are unchanged. All 72 cached experiment runs reproduce exactly.
+
+### Front and back from the connectome (`--retinotopy`, `retino.py`)
+Opt-in, geometric eyes only. FlyWire's optic-lobe column table gives every LPLC2 and LC4 neuron (314, both eyes) a front-to-back place in the visual field: the synapse-weighted mean position of the columnar cells that connect to it (T4/T5 for LPLC2; T2 and Tm2/3/4 for LC4). Each neuron is then driven by how close the predator is to where it looks (30° wide, azimuth only), instead of one rate per eye.
+- **The map is real.** With it, LC4 → DNp11 synapses fall towards the front (r = −0.77 in both eyes) and LC4 → DNp02 synapses rise (r = +0.37 and +0.60). These are the opposing gradients of Dombrovski et al. 2023; their finding that DNp11 gets the backward-looking LC4 fixes which end is the front. The neuron positions in the FlyWire annotations do not work for this (r = 0.3–0.5).
+- **The brain reads front and back, given time.** Open loop, 300 ms of looming on the left eye, 3 seeds (`tools/fb_probe.py`):
+
+  | Threat azimuth | 0° (front) | 30° | 60° | 90° (side) | 120° | 150° (rear) |
+  |---|---|---|---|---|---|---|
+  | DNp02 (Hz) | 28 | 47 | 50 | 42 | 24 | 0 |
+  | DNp11 (Hz) | 0 | 4 | 35 | 53 | 52 | 37 |
+  | balance (DNp11 − DNp02) / sum | −1.00 | −0.85 | −0.18 | +0.12 | +0.36 | +1.00 |
+
+- **In closed loop the Giant Fiber is too fast for it.** The takeoff fires on the first Giant Fiber spike, when DNp02 and DNp11 have fired 0–2 spikes. The escape direction uses their balance anyway, shrunk towards "at the side" when the evidence is thin. Direction error, 5 seeds, against the default mode:
+
+  | Attack | One rate per eye (default) | `--retinotopy` |
+  |---|---|---|
+  | from the left | 1–20° | 1–12° |
+  | from the right | 3–16° | 3–21°, and no direction signal in 2 of 5 |
+  | while feeding | 4–22° | 3–27° |
+  | head-on | 6–92° (2 caught in flight) | 17–62° (3 caught in flight) |
+  | from the rear left | 52–72° | no takeoff: caught 5 of 5 |
+
+  So it helps a little for side and head-on attacks, and it exposes a weak spot: a predator coming from the rear, while the fly walks away from it, drives only the few backward-looking neurons, at a low rate, and the Giant Fiber never fires. Real flies do escape such attacks. This fits what is known about the fly, where Giant Fiber takeoffs are the fast, poorly aimed ones and the aimed takeoffs take longer and do not need the Giant Fiber (von Reyn et al. 2014); the model has only the fast kind.
+- **Cost:** takeoffs are 75–140 ms later for the attack from the left (480–605 against 405–505 ms), because fewer neurons are driven. Speed of the simulation is unchanged.
+- **Assumptions:** one eye covers −10° to 160° of azimuth, linear in column position; elevation is ignored; the two readout numbers (`RETINO`) were set on these 25 runs.
 
 ### Hunger and meals (`--hunger`, `--meal-ms`, scenario `sugar_meal`)
 Hunger (0 = sated, 1 = starved, default 1) scales the sweet neurons' rate and raises the bitter neurons' rate in fed flies (Inagaki et al. 2012, 2014). With `meal_ms`, feeding lowers hunger. Both are assumptions; what follows from them comes out of the brain model:
@@ -212,7 +242,7 @@ flybody (Vaxenburg et al., Nature 2025) runs in its own venv, `ext/flybody-venv`
 - **Result:** in `loom --flight` the Giant Fiber fires at 405 ms. The fly flies 49 mm in 0.51 s and the predator ends 21 mm away. Over the 25 direction runs above the flights are 20–71 mm long; two head-on flights were caught in the air. The flight is deterministic for a given seed and takeoff time. (The videos in the investigations of 2 and 3 December were made with the earlier rule, away from the predator's true position.)
 - **Body turns:** in the recorded escapes the body heading differs from the direction of travel by up to ~70° (real flies slip sideways in evasive turns), so the replayed fly visibly turns while it flies.
 - **Limits:**
-  - The brain decides *when* (the GF spike) and *which side*. It cannot tell front from back.
+  - The brain decides *when* (the GF spike) and *which side*; front and back only with `--retinotopy`, and weakly.
   - The flight itself is a recorded escape flown by a trained controller, not steered by the brain's DNs.
   - Body pitch and wing angles are mapped onto NeuroMechFly approximately: only the wing stroke is used, not wing pitch or deviation.
 - `flight.py ... --video` also writes a close-up of the flybody model itself (`flight.mp4`).
