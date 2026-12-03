@@ -1,5 +1,5 @@
 """Re-run the simulations behind the README's learning, flyvis self-motion and nerve-cord claims.
-    .venv/bin/python tools/verify_sims.py   (~20 min, 12 processes)"""
+    .venv/bin/python tools/verify_sims.py   (about an hour, 4 processes)"""
 import sys, json, contextlib, io, warnings, collections; sys.path.insert(0, ".")
 from multiprocessing import Pool
 import numpy as np, pandas as pd
@@ -39,7 +39,7 @@ if __name__ == "__main__":
             [("vnc", "loom", s, ["DNp01"]) for s in range(3)]
     for opt in [(0.0, 0.15), (3.0, 0.12), (4.0, 0.14), (6.0, 0.08), "geom"]:
         jobs += [("vis", sc, s, opt) for sc in ("loom", "loom_front", "loom_static", "jump_control") for s in range(3)]
-    with Pool(12) as p:
+    with Pool(4) as p:      # flyvis renders on the GPU: more than ~4 at once lose frames
         res = p.map(job, jobs, chunksize=1)
     df = pd.DataFrame(res)
     df.to_json("scratch/vsim_results.json", orient="records")

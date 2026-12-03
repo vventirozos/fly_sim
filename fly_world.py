@@ -17,6 +17,7 @@ Usage:
     python fly_world.py loom            # predator swoops in from the left
     python fly_world.py bitter          # fly walks onto a bitter patch
     python fly_world.py sugar           # fly finds sugar: MN9 -> proboscis extension, stops to feed
+    python fly_world.py sugar_meal      # eats until sated, then walks off (also: --hunger 0.3, --meal-ms 700)
     python fly_world.py food_choice     # sugar+bitter patch first, clean sugar further on
     python fly_world.py heat            # hot spot ahead-right
     python fly_world.py wind            # wind gust mid-walk
@@ -60,10 +61,16 @@ GROUPS = {"sugar_GRNs": "sugar", "bitter_GRNs": "bitter", "water_GRNs": "water",
 
 
 def group_ids(name):
-    """FlyWire ids for a cell type or one of the GROUPS names."""
+    """FlyWire ids for a cell type or one of the GROUPS names. Unknown names raise (a typo must not
+    run as a lesion of zero neurons)."""
     if name in GROUPS:
         return ANN.index[ANN.cell_sub_class.astype(str) == GROUPS[name]]
-    return ANN.index[_ct == name]
+    ids = ANN.index[_ct == name]
+    if not len(ids):
+        import difflib
+        close = difflib.get_close_matches(str(name), [t for t in set(_ct) | set(GROUPS) if isinstance(t, str)], n=4)
+        raise ValueError(f"unknown cell type '{name}'" + (f"; did you mean {close}?" if close else ""))
+    return ids
 
 
 def _ids(mask):
@@ -83,7 +90,14 @@ SENSORY = {
 
 # Descending neurons whose behavioural role is well established experimentally.
 # These are the ONLY channels through which the brain moves the body.
+# ESC_L / ESC_R: descending neurons that fire only for looming on their own side in this model
+# (open-loop probe, 3 seeds: same-side LPLC2+LC4 at 120 Hz -> DNp02 124, DNp04 198, DNp05 104, DNp11 112 Hz;
+# other-side -> 0 Hz for all four). DNp02 and DNp11 steer the takeoff direction in the fly (Dombrovski et al.
+# 2023). Their left/right balance sets the direction of the escape flight (ESCAPE below).
+ESC_TYPES = ["DNp02", "DNp04", "DNp05", "DNp11"]
 MOTOR = {
+    "ESC_L": _ids(_ct.isin(ESC_TYPES) & (ANN.side == "left")),
+    "ESC_R": _ids(_ct.isin(ESC_TYPES) & (ANN.side == "right")),
     "GF_L": _ids((_ct == "DNp01") & (ANN.side == "left")),    # Giant Fiber -> escape takeoff
     "GF_R": _ids((_ct == "DNp01") & (ANN.side == "right")),
     "MDN_L": _ids((_ct == "MDN") & (ANN.side == "left")),     # moonwalker -> backward walking
@@ -109,6 +123,15 @@ READOUT = dict(
 # torque -> no tumbling), with leg adhesion released while airborne. flygym 1.x has no
 # flight, so the fly hops and lands, then resumes walking.
 JUMP = dict(speed_mm_s=300.0, duration_ms=5.0, away=0.6, up=0.8, recover_ms=150.0)
+# Direction of the escape. The brain decides the side: asym = (ESC_L - ESC_R) / (ESC_L + ESC_R), smoothed
+# over tau_ms. The fly heads away from the side that fires more; when both sides fire alike the threat is
+# taken to be in front (both eyes see it) and the fly heads backward:
+#     lateral = -asym (positive = left),   longitudinal = -(1 - |asym|)
+# Front versus back is NOT known to the brain model (LPLC2/LC4 are driven as one population per eye), so a
+# threat from behind is misjudged; meta["escape_direction"]["error_deg"] records how far off the choice was.
+# flight: "brain" (default) or "geometry" (away from the predator's true position, the old rule).
+# hop: the hop-and-land jump without --flight keeps "geometry", so the earlier control results still hold.
+ESCAPE = dict(tau_ms=50.0, min_hz=1.0, flight="brain", hop="geometry")
 # MN9 -> feeding. MN9 is the proboscis motor neuron (it is in the brain model). Its smoothed
 # rate sets proboscis extension. Stopping to feed above stop_hz is an ASSUMPTION of this
 # readout (real flies stop when tarsi touch sugar, via circuits not modelled here).
@@ -128,6 +151,12 @@ VNC_CFG = dict(walk_cmd_hz=100.0,   # tonic DNg100 (walking command) = explorati
 # 485-530 ms; weaker inhibition re-triggers escapes on landing flow, stronger misses re-approaches.
 # efference_ms (mute detectors after own takeoff) was tested and made things worse; kept at 0.
 VISION_CFG = dict(gain=600.0, threshold=0.14, max_hz=200.0, k_inh=4.0, efference_ms=0.0)
+# Hunger (0 = sated, 1 = starved; default 1 = the behaviour of all earlier runs). Starvation raises the
+# sugar sensitivity of sweet taste neurons and lowers bitter sensitivity (Inagaki et al. 2012, 2014):
+#   sugar rate x hunger,   bitter rate x (1 + bitter_fed x (1 - hunger)).
+# With meal_ms set, feeding lowers hunger (by 1 per meal_ms of feeding), so a meal ends by itself when
+# the sugar drive no longer holds MN9 above FEED["stop_hz"]. Both are ASSUMPTIONS of this model.
+HUNGER = dict(bitter_fed=0.5)
 TASTE_COLORS = {("sugar",): (0.15, 0.75, 0.3, 0.6), ("bitter",): (0.8, 0.1, 0.6, 0.6),
                 ("bitter", "sugar"): (0.75, 0.55, 0.1, 0.6)}
 
@@ -150,6 +179,7 @@ class DangerArena(FlatTerrain):
             self.predator_body = body
             self.predator_pos = np.array(p["start"], float)
             self.fly_pos = np.zeros(3)      # updated by the main loop every chunk
+            self.fly_now = None             # updated every physics step (catch test)
             self.committed_target = None    # predator stops steering in the final strike
             self.caught_t = None
         for f in scenario.get("food", []):
@@ -178,7 +208,10 @@ class DangerArena(FlatTerrain):
                     self.predator_pos += d / dist * min(p["speed"] * dt, dist)
                 elif self.committed_target is not None:
                     self.committed_target = None           # missed: turn around and pursue again
-                if self.caught_t is None and np.linalg.norm(self.predator_pos - aim) < p["radius"] + 0.5:
+                # the catch is judged on where the fly is now (fly_now: every physics step); the pursuit
+                # aims at fly_pos, which the predator sees once per brain chunk
+                now = (self.fly_now if self.fly_now is not None else self.fly_pos) + np.array([0, 0, 0.8])
+                if self.caught_t is None and np.linalg.norm(self.predator_pos - now) < p["radius"] + 0.5:
                     self.caught_t = self.t
             physics.bind(self.predator_body).mocap_pos = self.predator_pos
 
@@ -279,6 +312,22 @@ def readout(hz, state):
     return drive, mode
 
 
+def brain_away(state, fwd):
+    """Escape direction chosen by the brain (unit vector in the world, xy), or None when the direction
+    neurons are silent. See ESCAPE."""
+    l, r = state.get("esc", (0.0, 0.0))
+    if l + r < ESCAPE["min_hz"]:
+        return None, 0.0
+    asym = (l - r) / (l + r)
+    left = np.array([-fwd[1], fwd[0]])
+    v = -(1.0 - abs(asym)) * np.asarray(fwd) - asym * left
+    return v / (np.linalg.norm(v) + 1e-9), float(asym)
+
+
+def _angle_deg(a, b):
+    return float(np.degrees(np.arccos(np.clip(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b) + 1e-9), -1, 1))))
+
+
 # --------------------------------------------------------------------------
 SCENARIOS = {
     # predator: dark sphere that launches at launch_s, pursues the fly, commits to a
@@ -300,9 +349,17 @@ SCENARIOS = {
     "odor_B": dict(duration=1.5, odor=dict(name="B", center=(8.0, 0.0), sigma=3.0)),
     "loom_front": dict(duration=1.2, predator=dict(start=(25.0, 0.0, 4.0), radius=1.5, speed=45.0,
                                                    launch_s=0.3, commit_mm=6.0)),
+    # the same attack from the right, and from behind (tests the brain's choice of escape direction)
+    "loom_right": dict(duration=1.2, predator=dict(start=(6.0, -18.0, 5.0), radius=1.5, speed=45.0,
+                                                   launch_s=0.3, commit_mm=6.0)),
+    "loom_behind": dict(duration=1.2, predator=dict(start=(-18.0, 3.0, 5.0), radius=1.5, speed=45.0,
+                                                    launch_s=0.3, commit_mm=6.0)),
     # food patches: legs on a patch drive the listed taste neurons (Hz)
     "bitter": dict(duration=1.5, camera="camera_right_front", food=[dict(center=(5.0, 0.0), radius=3.0, tastes={"bitter": 150.0})]),
     "sugar": dict(duration=1.5, camera="camera_right_front", food=[dict(center=(5.0, 0.0), radius=3.0, tastes={"sugar": 100.0})]),
+    # a whole meal: feeding lowers hunger, the fly stops eating and walks off the patch by itself
+    "sugar_meal": dict(duration=2.5, camera="camera_right_front", meal_ms=700.0,
+                       food=[dict(center=(5.0, 0.0), radius=3.0, tastes={"sugar": 100.0})]),
     "food_choice": dict(duration=2.0, camera="camera_right_front", food=[
         dict(center=(4.5, 0.0), radius=2.0, tastes={"sugar": 100.0, "bitter": 100.0}),   # contaminated food
         dict(center=(11.5, 0.0), radius=2.5, tastes={"sugar": 100.0})]),                # clean food
@@ -311,14 +368,32 @@ SCENARIOS = {
 }
 
 
+def run_tag(name, silence=(), seed=0, vnc=False, vision="geom", activate=None, train=None, flight=False,
+            hunger=1.0, meal_ms=None):
+    """Folder name of a run: everything that changes the result is in it, so runs never overwrite
+    each other (seed 0 and the defaults are left out)."""
+    return name + ("_no_" + "_".join(silence) if silence else "") + \
+        ("_act_" + "_".join(f"{k}@{v:g}" for k, v in sorted(activate.items())) if activate else "") + \
+        ("_trained_" + "_".join(t.replace(":", "-") for t in train) if train else "") + \
+        (f"_hunger{hunger:g}" if hunger != 1.0 else "") + (f"_meal{meal_ms:g}" if meal_ms else "") + \
+        ("_flight" if flight else "") + ("_vnc" if vnc else "") + ("_flyvis" if vision == "flyvis" else "") + \
+        (f"_s{seed}" if seed else "")
+
+
 def run(name, duration=None, video=True, silence=(), seed=0, outdir=None, vnc=False, vision="geom",
-        activate=None, train=None, flight=False):
-    """activate: {cell_type: Hz} -- tonic Poisson drive on top of the senses (optogenetic-style)."""
+        activate=None, train=None, flight=False, hunger=None, meal_ms=None):
+    """activate: {cell_type: Hz} -- tonic Poisson drive on top of the senses (optogenetic-style).
+    hunger: 0 (sated) .. 1 (starved, default); meal_ms: ms of feeding that takes hunger from 1 to 0."""
     sc = dict(SCENARIOS[name])
     duration = duration or sc["duration"]
-    tag = name + ("_no_" + "_".join(silence) if silence else "") + \
-        ("_trained_" + "_".join(t.replace(":", "-") for t in train) if train else "") + ("_flight" if flight else "") + ("_vnc" if vnc else "") + \
-        ("_flyvis" if vision == "flyvis" else "")
+    hunger = float(sc.get("hunger", 1.0) if hunger is None else hunger)
+    meal_ms = sc.get("meal_ms") if meal_ms is None else meal_ms
+    if not 0.0 <= hunger <= 1.0:
+        raise ValueError("hunger must be between 0 and 1")
+    for typ in list(silence) + list(activate or {}):
+        group_ids(typ)                       # raises on an unknown name, before anything is written
+    tag = run_tag(name, silence, seed, vnc, vision, activate, train, flight,          # scenario defaults are not in the name
+                  hunger if hunger != sc.get("hunger", 1.0) else 1.0, meal_ms if meal_ms != sc.get("meal_ms") else None)
     out = Path(outdir or ROOT / "results" / tag)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -381,7 +456,7 @@ def run(name, duration=None, video=True, silence=(), seed=0, outdir=None, vnc=Fa
     fly_bodies = np.array([b for b in range(m.nbody) if m.id2name(b, "body").startswith(f"{fly.name}/")])
     body_mass = m.body_mass[fly_bodies][:, None]
     jump_steps_left = 0
-    state = {"t": 0.0}
+    state = {"t": 0.0, "hunger": hunger}
     eyes = None
     if vision == "flyvis":
         from vision import FlyvisEyes
@@ -443,6 +518,8 @@ def run(name, duration=None, video=True, silence=(), seed=0, outdir=None, vnc=Fa
         if "predator" in sc:
             arena.fly_pos = obs["fly"][0].copy()
         rates, sig = senses(sc, arena, obs, state)
+        rates["sugar"] *= state["hunger"]
+        rates["bitter"] *= 1.0 + HUNGER["bitter_fed"] * (1.0 - state["hunger"])
         for k, hz in rates.items():
             brain.set_rate(sens_idx[k], hz)
         if mbody is not None:                  # MBON rates scale with odor concentration at the head
@@ -471,37 +548,53 @@ def run(name, duration=None, video=True, silence=(), seed=0, outdir=None, vnc=Fa
                                     n_active=int((cord.R > 1).sum()),
                                     gf_in_hz=float(cord.R[gf_vi].mean()))
             vnc_log.append(np.array([cord.R[pools[k]].mean() for k in pool_keys]))
+        ke = CHUNK_MS / ESCAPE["tau_ms"]
+        el, er = state.get("esc", (0.0, 0.0))
+        state["esc"] = ((1 - ke) * el + ke * hz["ESC_L"], (1 - ke) * er + ke * hz["ESC_R"])
         a = CHUNK_MS / FEED["ema_tau_ms"]
         state["mn9_ema"] = (1 - a) * state.get("mn9_ema", 0.0) + a * hz["MN9"]
         if sc.get("force_takeoff_ms") is not None and abs(state["t"] * 1000 - sc["force_takeoff_ms"]) < CHUNK_MS / 2:
             state["forced_takeoff"] = True        # experimenter-triggered jump (control)
         drive, mode = readout(hz, state)
+        if mode == "feeding" and meal_ms:          # eating lowers hunger; the meal ends by itself
+            state["hunger"] = max(state["hunger"] - CHUNK_MS / meal_ms, 0.0)
         ext = float(np.clip(state["mn9_ema"] / FEED["full_hz"], 0, 1))      # proboscis extension 0..1
         sim.physics.bind(prob_act[0]).ctrl = FEED["rostrum"] * ext
         sim.physics.bind(prob_act[1]).ctrl = FEED["haustellum"] * ext
 
-        if mode == "TAKEOFF" and flight:
-            # hand over to flybody: record the takeoff state and stop the walking simulation here
+        if mode == "TAKEOFF":
             p0 = obs["fly"][0]
             fwd = obs["fly_orientation"][:2] / (np.linalg.norm(obs["fly_orientation"][:2]) + 1e-9)
             heading = float(np.arctan2(fwd[1], fwd[0]))
-            tk = dict(t_ms=round(state["t"] * 1000, 1), pos_mm=p0.tolist(), heading_rad=heading,
-                      seed=seed, predator_on_left=False, predator_pos_mm=None, away_rel_rad=0.0)
+            true_away = None
             if "predator" in sc:
-                rel = arena.predator_pos[:2] - p0[:2]
-                tk.update(predator_on_left=bool(fwd[0] * rel[1] - fwd[1] * rel[0] > 0),
-                          predator_pos_mm=arena.predator_pos.tolist(), predator_radius_mm=sc["predator"]["radius"],
-                          predator_speed_mm_s=sc["predator"]["speed"],
-                          away_rel_rad=float((np.arctan2(-rel[1], -rel[0]) - heading + np.pi) % (2 * np.pi) - np.pi))
+                true_away = p0[:2] - arena.predator_pos[:2]
+                true_away = true_away / (np.linalg.norm(true_away) + 1e-9)
+            chosen, asym = brain_away(state, fwd)
+            source = ESCAPE["flight" if flight else "hop"]
+            if source == "brain" and chosen is not None:
+                away = chosen
+            elif true_away is not None and source == "geometry":
+                away = true_away
+            else:                                   # no direction signal at all: straight ahead
+                away, source = fwd, "none (straight ahead)"
+            esc_dir = dict(source=source, asym=round(asym, 3), esc_L_hz=round(state["esc"][0], 1),
+                           esc_R_hz=round(state["esc"][1], 1),
+                           brain_error_deg=None if chosen is None or true_away is None else round(_angle_deg(chosen, true_away), 1),
+                           error_deg=None if true_away is None else round(_angle_deg(away, true_away), 1))
+            state.setdefault("escape_dirs", []).append(esc_dir)
+        if mode == "TAKEOFF" and flight:
+            # hand over to flybody: record the takeoff state and stop the walking simulation here
+            tk = dict(t_ms=round(state["t"] * 1000, 1), pos_mm=p0.tolist(), heading_rad=heading,
+                      seed=seed, predator_pos_mm=None, direction=esc_dir,
+                      away_rel_rad=float((np.arctan2(away[1], away[0]) - heading + np.pi) % (2 * np.pi) - np.pi))
+            if "predator" in sc:
+                tk.update(predator_pos_mm=arena.predator_pos.tolist(), predator_radius_mm=sc["predator"]["radius"],
+                          predator_speed_mm_s=sc["predator"]["speed"])
             (out / "takeoff.json").write_text(json.dumps(tk))
             end_reason = "TAKEOFF -> flight"
         if mode == "TAKEOFF":
             jump_steps_left = int(JUMP["duration_ms"] / 1000 / PHYS_DT)
-            if "predator" in sc:
-                away = obs["fly"][0][:2] - arena.predator_pos[:2]
-            else:
-                away = obs["fly_orientation"][:2]
-            away = away / (np.linalg.norm(away) + 1e-9)
             direction = np.r_[JUMP["away"] * away, JUMP["up"]]
             accel = direction / np.linalg.norm(direction) * JUMP["speed_mm_s"] / (JUMP["duration_ms"] / 1000)
             jump_force = body_mass * accel          # same acceleration for every segment
@@ -510,6 +603,7 @@ def run(name, duration=None, video=True, silence=(), seed=0, outdir=None, vnc=Fa
                 sim.physics.data.xfrc_applied[fly_bodies, :3] = jump_force if jump_steps_left > 0 else 0.0
                 jump_steps_left = max(jump_steps_left - 1, 0)
                 obs, _, term, trunc, info = sim.step(drive)
+                arena.fly_now = obs["fly"][0]
                 if eyes is not None and info.get("vision_updated"):
                     state["vis"] = eyes.step(obs["vision"])
                 if video:
@@ -525,7 +619,7 @@ def run(name, duration=None, video=True, silence=(), seed=0, outdir=None, vnc=Fa
         log.append(dict(t_ms=(c + 1) * CHUNK_MS, x=p[0], y=p[1], z=p[2],
                         heading=float(np.degrees(np.arctan2(obs["fly_orientation"][1], obs["fly_orientation"][0]))),
                         drive_L=drive[0], drive_R=drive[1], mode=mode, n_active=int(nz.size),
-                        mn9_ema_hz=state["mn9_ema"], proboscis=ext,
+                        mn9_ema_hz=state["mn9_ema"], proboscis=ext, hunger=state["hunger"],
                         **({f"vnc_{k}": v for k, v in state["vnc_out"].items()} if cord is not None else {}),
                         **{f"in_{k}": v for k, v in rates.items()},
                         **{f"out_{k}_hz": v for k, v in hz.items()}, **sig,
@@ -549,10 +643,12 @@ def run(name, duration=None, video=True, silence=(), seed=0, outdir=None, vnc=Fa
     spikes["flywire_id"] = brain.ids[spikes.neuron_index]
     spikes.to_parquet(out / "spikes.parquet")
     meta = dict(scenario=name, config=sc, duration=duration, chunk_ms=CHUNK_MS, silenced=list(silence),
-                activated=activate or {}, trained=list(train or []), readout=READOUT, jump=JUMP, feed=FEED, end_reason=end_reason, vnc=vnc, vision=vision,
+                activated=activate or {}, trained=list(train or []), seed=seed,
+                hunger=hunger, meal_ms=meal_ms, readout=READOUT, jump=JUMP, feed=FEED, end_reason=end_reason, vnc=vnc, vision=vision,
                 vnc_cfg=VNC_CFG if vnc else None, vision_cfg=VISION_CFG if vision == "flyvis" else None,
                 caught_ms=(arena.caught_t * 1000 if getattr(arena, "caught_t", None) is not None else None),
-                takeoffs_ms=state.get("takeoffs_ms", []),
+                takeoffs_ms=state.get("takeoffs_ms", []), escape_direction=(state.get("escape_dirs") or [None])[0],
+                escape=ESCAPE,
                 wall_s=time.time() - t0)
     (out / "meta.json").write_text(json.dumps(meta, indent=2, default=str))
     if cord is not None:
@@ -629,7 +725,7 @@ def _fly(out, sim, fly, arena, video):
             # flybody wing yaw: 0 = out sideways, +90 deg = folded back; NeuroMechFly wing rest = folded back
             stroke = np.clip(90.0 - np.degrees(wings[k, yaw_col[s]]), 0.0, 170.0)
             m.body_quat[wing_id[s]] = as_wxyz(Rot.from_euler("z", sign * stroke, degrees=True) * wing_rest[s])
-        arena.fly_pos = pos.copy()
+        arena.fly_pos = arena.fly_now = pos.copy()
         if hasattr(arena, "predator_pos"):
             arena.step(dt, sim.physics)
             dist.append(float(np.linalg.norm(arena.predator_pos - pos)))
@@ -664,9 +760,11 @@ if __name__ == "__main__":
     ap.add_argument("--flight", action="store_true", help="real escape flight with flybody after the GF fires")
     ap.add_argument("--train", nargs="*", default=[], help="ODOR:DAN, e.g. A:PPL1 (punish) or A:PAM (reward)")
     ap.add_argument("--activate", nargs="*", default=[], help="TYPE=HZ, e.g. DNp01=100 (optogenetic-style drive)")
+    ap.add_argument("--hunger", type=float, help="0 = sated .. 1 = starved (default 1)")
+    ap.add_argument("--meal-ms", type=float, help="ms of feeding that satisfies a starved fly (default: never)")
     ap.add_argument("--vision", choices=["geom", "flyvis"], default="geom",
                     help="looming input: geometric rule or flyvis on rendered compound-eye images")
     a = ap.parse_args()
     act = {k: float(v) for k, v in (x.split("=") for x in a.activate)}
     run(a.scenario, a.duration, not a.no_video, tuple(a.silence), a.seed, vnc=a.vnc, vision=a.vision, activate=act,
-        train=a.train, flight=a.flight)
+        train=a.train, flight=a.flight, hunger=a.hunger, meal_ms=a.meal_ms)

@@ -1,5 +1,6 @@
 """Open-loop probe: stimulate each 'danger' sensory population and list which
-descending / motor neurons respond. Determines the brain->body readout."""
+descending / motor neurons respond. This is how the brain->body readout was chosen.
+    .venv/bin/python tools/probe_dangers.py   (from the project root; writes scratch/results_probe.csv)"""
 import sys, time, numpy as np, pandas as pd
 sys.path.insert(0, ".")
 from brain import Brain, load_annotations
@@ -15,7 +16,7 @@ DANGERS = {
     "wind":       (ids(sub=="wind_gravity"), 100),
     "sugar(ctrl)":(ids(sub=="sugar"), 150),
 }
-MN9 = [720575940660219265, 720575940618238523]
+MN9 = ann.index[ct == "CB0701"].tolist()          # MN9 = CB0701 in FlyWire v783
 out_mask = ann.super_class.isin(["descending","motor"])
 T = 500
 rows = []
@@ -31,4 +32,4 @@ for name, (fids, hz) in DANGERS.items():
     print(f"\n== {name}: {len(ix)} neurons @ {hz}Hz, active total={len(df)}  ({el:.1f}s)")
     print("   " + ", ".join(f"{t}/{s[0] if isinstance(s,str) else '?'}={h:.0f}" for (t, s), h in agg.items()) or "   (no DN/MN output)")
     for (t, s), h in agg.items(): rows.append((name, t, s, h))
-pd.DataFrame(rows, columns=["danger", "cell_type", "side", "max_hz"]).to_csv("results_probe.csv", index=False)
+pd.DataFrame(rows, columns=["danger", "cell_type", "side", "max_hz"]).to_csv("scratch/results_probe.csv", index=False)

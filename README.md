@@ -11,11 +11,10 @@ world ─senses─► sensory neurons ─► BRAIN ─► descending neurons ─
 ## Files
 | | |
 |---|---|
-| `brain.py` | Event-driven numpy engine. Same equations/params as `fly-brain/code/run_pytorch.py`, ~36x faster on CPU (1 s of brain ≈ 5 s on the M4 Max). Parity vs the repo engine: rate r=0.997, spike totals within 1%. |
-| `fly_world.py` | Closed loop: arena + dangers, sensory mapping (`SENSORY`), motor readout (`MOTOR`, `READOUT`, `JUMP`), scenarios (`SCENARIOS`). |
+| `brain.py` | Event-driven numpy engine. Same equations/params as `fly-brain/code/run_pytorch.py`, ~36x faster on CPU. Parity vs the repo engine: rate r=0.997, spike totals within 1%. The delay line is a ring buffer and the state is updated in place, which made the loop another 1.5x faster with identical spikes. Silenced neurons have no synapses and ignore direct drive. |
+| `fly_world.py` | Closed loop: arena + dangers, sensory mapping (`SENSORY`), motor readout (`MOTOR`, `READOUT`, `JUMP`, `ESCAPE`), hunger (`HUNGER`), scenarios (`SCENARIOS`). Unknown cell-type names raise. Every run folder name carries what changes the result (lesion, activation, seed, hunger, …), so runs don't overwrite each other. |
 | `validate.py` | Step 4: brain vs published optogenetics results (9 tests) → `results/validation.csv`. |
 | `lesion_screen.py` | Step 1: silence every cell type active in the loom run, 3 seeds each → `results/lesion_screen.csv` (~5 min). `lesion_screen.py flyvis` repeats it with flyvis eyes → `results/lesion_screen_flyvis.csv` (~45 min). |
-| `probe_dangers.py` | Open-loop: stimulate each sensory group, list which descending/motor neurons respond. |
 | `analyze.py` + `report_template.html` | Builds `report.html` (outcomes, activity per layer, activation cascade, GF inputs). Videos are embedded, so the file is self-contained and can be moved or shared on its own. |
 | `vnc.py` | Ventral nerve cord: numpy re-implementation of the Pugliese et al. 2025 MANC rate model (23,628 neurons). Checked against the authors' JAX code on their T1 network (same 63 active neurons, final-rate r=0.92). Data in `ext/vnc/` (cloned repo). |
 | `scientist.py` | AI scientist: the local LLM (Ghost's llama-server on Eva) runs experiments through tools. |
@@ -23,7 +22,8 @@ world ─senses─► sensory neurons ─► BRAIN ─► descending neurons ─
 | `flight.py` | flybody escape flight (own venv `ext/flybody-venv`), started by `fly_world.py --flight`. |
 | `vision.py` | flyvis (Lappalainen et al. 2024) on the fly's rendered compound eyes + LPLC2/LC4-like looming detectors built from T5 motion signals. T4/T5 preferred directions are measured on the network (`cache/flyvis_dirs.json`). |
 | `tools/` | The experiments behind the numbers in this README. Run them from the project root; they write their outputs to `scratch/`. They cover: flyvis detector fitting (`vis_record`, `vis_replay`, `vis_suppress`, `vis_seeds`, `geom_base`), nerve-cord checks (`vnc_ref` needs `ext/vnc-venv`, `vnc_scan`, `vnc_dn_effects`, `ttmn_seeds`, `gap`, `vnc_check`, `vnc_speed`) and brain-engine parity (`parity`). |
-| `run_all.sh` | All scenarios + lesions in parallel (~1 min). |
+| `run_all.sh` | All scenarios + lesions, 4 at a time (more renderers than that run the GPU out of memory). |
+| `tests/` | Fast checks (`.venv/bin/python -m pytest tests -q`, ~5 s): the brain is deterministic, silenced neurons stay silent, unknown names raise, run folders and cache keys don't collide, the paired comparison and the number check behave. |
 | `annotations/neuron_annotations.tsv` | FlyWire cell types (Schlegel et al. 2024). |
 
 ## Setup
@@ -62,7 +62,7 @@ cd ~/temp/fly-sim
 .venv/bin/python fly_world.py loom --vnc --vision flyvis  # eyes -> brain -> nerve cord
 ./run_all.sh && .venv/bin/python analyze.py && open report.html
 ```
-Scenarios: `loom`, `loom_front`, `sugar`, `food_choice`, `bitter`, `heat`, `wind`, plus two controls for the looming detector: `loom_static` (the predator never launches) and `jump_control` (a takeoff is forced at 300 ms with a static predator, so any later takeoff is a false alarm from landing flow). Add your own in `SCENARIOS`.
+Scenarios: `loom`, `loom_front`, `loom_right`, `loom_behind`, `feed_threat`, `sugar`, `sugar_meal`, `food_choice`, `bitter`, `heat`, `wind`, `odor_A`, `odor_B`, plus two controls for the looming detector: `loom_static` (the predator never launches) and `jump_control` (a takeoff is forced at 300 ms with a static predator, so any later takeoff is a false alarm from landing flow). Add your own in `SCENARIOS`.
 
 ## Results so far (2026-12-02)
 - **Loom:** LPLC2/LC4 → PVLP011/DNp04/DNp103 → **Giant Fiber (DNp01)** fires 105–190 ms after launch (mean 153 ms, 3 seeds) → escape jump, repeated on every attack.
@@ -90,6 +90,30 @@ two negative controls ✓. **Water→MN9 fails** (0 Hz even at 200 Hz input; the
 - **Robust:** DNp01 → no escape, caught 3/3. **LPLC2 → caught 3/3** (with the geometric rule it only delayed the escape by 108 ms). LC4 → caught 2/3.
 - **The escape-timing effects disappear.** With the eye model, the first escape is about 498 ms for almost every lesion. The detector output steps from zero to full rate once the expansion crosses threshold, so the brain gets the whole signal at once and the smaller pathways have nothing to delay. The geometric rule ramps up gradually, which is why PVLP069 (+90 ms), DNp70 (+78 ms), DNp04 (−85 ms) etc. had effects there. Those timing effects therefore depend on how the input ramps up.
 - Six types (LC4, AVLP396, AVLP498, DNp70, PVLP069, PVLP011) go from caught 1/3 to 2/3. That is a one-run difference, within noise at 3 seeds.
+
+### Escape direction chosen by the brain (`ESCAPE`, with `--flight`)
+Four descending neuron types fire only for looming on their own side. In an open-loop probe (same-side LPLC2+LC4 at 120 Hz, 3 seeds) DNp02, DNp04, DNp05 and DNp11 fire at 124, 198, 104 and 112 Hz; for the other side all four stay at 0 Hz. DNp02 and DNp11 are the neurons that steer takeoff direction in the fly (Dombrovski et al. 2023). Their left/right balance over the last ~50 ms now sets the direction of the escape flight: away from the side that fires more, and backward when both sides fire alike.
+
+| Attack (5 seeds) | Angle between the brain's choice and straight away from the predator |
+|---|---|
+| from the left (`loom`) | 1–20° |
+| from the right (`loom_right`) | 3–16° |
+| while feeding (`feed_threat`) | 4–22° |
+| head-on (`loom_front`) | 6–92° |
+| from behind (`loom_behind`) | 73–161° |
+| from the left, the four types silenced | 92–111° (no signal: flies straight ahead) |
+
+- **Side: decided by the brain.** Side attacks are judged well, and silencing the four types removes the choice.
+- **Front versus back: not available.** LPLC2 and LC4 are driven as one population per eye, so the brain model cannot tell an attack from behind from one at the side. Head-on is unreliable for a second reason: the balance rests on a handful of spikes. The neuron positions in the FlyWire annotations were tested as a way to give each LPLC2/LC4 neuron a place in the visual field, so that the wiring's own front-back gradient onto DNp02/DNp11 could work. They correlate only weakly with that gradient (r = 0.3–0.5), so this needs the per-column tables of the optic lobe.
+- **The hop-and-land jump** (runs without `--flight`) still jumps away from the predator's true position, so the earlier control results are unchanged. All 72 cached experiment runs reproduce exactly.
+
+### Hunger and meals (`--hunger`, `--meal-ms`, scenario `sugar_meal`)
+Hunger (0 = sated, 1 = starved, default 1) scales the sweet neurons' rate and raises the bitter neurons' rate in fed flies (Inagaki et al. 2012, 2014). With `meal_ms`, feeding lowers hunger. Both are assumptions; what follows from them comes out of the brain model:
+- **A meal ends by itself.** In `sugar_meal` (3 seeds) the fly feeds for 405–455 ms, hunger falls to 0.35–0.42, MN9 drops below the stop threshold and the fly walks off the patch.
+- **Graded by hunger.** On `sugar`, a fly at hunger 0.6 starts feeding later (325 ms in both seeds, against 260 and 300 ms when starved) and feeds for less time; at 0.3 and below MN9 stays silent and it walks across the sugar.
+
+### Does the brain steer towards an odor? No
+Probe: odor receptor neurons of three food glomeruli (DM1, VA2, DM4), or the MBONs, driven at different rates on the left and right. The left steering neuron DNa02 fires (45–52 Hz for receptor input) and the right one stays near 0 Hz, whichever side gets more input, including equal input on both sides (40/40 Hz: 52 vs 0.8 Hz). So odor makes this model turn left, not towards the odor. Food seeking would need a hand-written rule, so it was not added.
 
 ### Feeding (MN9 → proboscis)
 - `sugar`: MN9 fires 35 ms after the fly steps on sugar (205 ms), and it stops and feeds from 260 ms (55 ms after contact).
@@ -128,7 +152,10 @@ Brain DN firing rates (20 ms smoothing) are clamped onto the same DN type and si
   - `list_cell_types`: search names and classes; `sugar_GRNs`-style sensory groups are included.
   - `connectome`: strongest typed partners of a cell type.
   - `probe`: open-loop brain, about 5 s.
-  - `run_experiment`: closed loop with the body, N seeds, compared with the intact fly; results are cached.
+  - `run_experiment`: closed loop with the body, N seeds. Options: silence, activate, `train` (odor learning), `hunger`, `nerve_cord`, `eyes` (flyvis). With a predator the fly flies away after takeoff, as in the videos.
+    - **What it returns:** per-seed results (takeoff, latency, caught, where the fly stood and fed per patch, escape direction error, turning, path) and `change_vs_intact`, a paired comparison seed by seed. A change is "clear" only when every seed moves the same way by more than twice the intact spread; otherwise it is "within noise". A mean over only the seeds that responded is labelled as such.
+    - **Cache:** the key includes a hash of the simulator's source files, so results from an older version of the model are never reused.
+    - **Budget:** only new, valid experiments count. A misspelled cell type or an exact repeat costs nothing.
   - `record_finding` and `finish`.
 - **Run 1** (question: does feeding delay escape, and through which neurons?): 19 turns, 9 experiments, 9 min. The method looked reasonable, but both conclusions were wrong:
   - "Feeding delays escape by 77 ms": silencing the sugar receptors removes feeding entirely, yet the delay stays (227 vs 230 ms). The difference comes from the standing fly's approach geometry, not from feeding.
@@ -157,6 +184,11 @@ The pipeline runs these steps:
 
 To add your own check, put a `review.md` in the run folder and rerun with `--reuse`.
 
+- **Automatic review.** After the answer, the scientist writes `review_auto.md`: every number in the answer is checked against the tool results (or a change, ratio or percentage of two results), and the model reviews its own findings in a second pass with a reviewer prompt. It is a first filter, not a replacement for reading the runs.
+- **Queue.** `pipeline.py --queue questions.txt` runs one question per line, one after another (for example overnight); a failed question does not stop the rest.
+- **Waiting and crashes.** While Ghost keeps the model the scientist says so at once and every 5 minutes, and gives up after `--max-wait-min` (default 120). Whatever stops an investigation, the notebook, findings and a report are still written.
+- **Other servers.** `FLY_LLM_URL`, `FLY_GHOST_URL` and `FLY_GHOST_KEY_FILE` override the defaults. Without a key file the slot protocol is skipped, so any OpenAI-compatible server with tool calling works.
+
 ## Learning fly (`mb.py`, scenarios `odor_A` / `odor_B`, `--train A:PPL1`)
 - **Why hybrid:** in the spiking model the antennal lobe ignites all-or-none. Driving the projection neurons (PNs) of 3 glomeruli activates ~515 PNs and 64% of Kenyon cells for any odor (overlap 0.98), so odor-specific memory is impossible there. This is a property of the uniform-parameter LIF model.
 - **The hybrid:** odor → glomerular PNs → Kenyon cells through FlyWire PN→KC synapses, with APL-like inhibition keeping the top 5% active. That gives 5.2% / 5.4% of Kenyon cells per odor, overlap 0.02, like real flies. Kenyon cells → MBONs use FlyWire KC→MBON synapses times a plastic factor, and the MBON rates are injected into the spiking brain.
@@ -172,21 +204,21 @@ To add your own check, put a `review.md` in the run folder and rerun with `--reu
 
 ## Real escape flight (`flight.py`, `--flight`)
 flybody (Vaxenburg et al., Nature 2025) runs in its own venv, `ext/flybody-venv`, with MuJoCo 4 and TensorFlow 2.18; the policies and data come from Janelia figshare and are stored in `ext/flybody-data`. Flybody's official install needs dm-reverb, which has no Mac build. That isn't needed here: the policy is a TF SavedModel, and TFP's old type names are registered as aliases.
-- **How the hand-over works:** with `--flight`, the brain's Giant Fiber spike starts the takeoff.
-  - **Choosing a flight:** flybody (`flight.py`) flies one of 184 recorded evasion flights (92 real + 92 mirrored). The candidates are those whose direction of travel, relative to the fly's heading, points within 35° of "away from the predator"; one is drawn from the seed and takeoff time, so different runs fly different escapes. flybody's trained wing controller and aerodynamics fly it.
+- **How the hand-over works:** with `--flight`, the brain's Giant Fiber spike starts the takeoff, and the brain's direction neurons choose the side (see "Escape direction chosen by the brain").
+  - **Choosing a flight:** flybody (`flight.py`) flies one of 184 recorded evasion flights (92 real + 92 mirrored). The candidates are those whose direction of travel, relative to the fly's heading, points within 35° of the direction the brain chose; one is drawn from the seed and takeoff time, so different runs fly different escapes. flybody's trained wing controller and aerodynamics fly it.
   - **Replay in the scene:** the flown motion is replayed on the NeuroMechFly body in the same arena, camera and 0.1× speed. That covers the path (cm → mm), body rotations relative to the takeoff pose (turned to the takeoff heading), and the wing stroke angles. The legs fold into a flight posture over 25 ms. flygym's physics is not stepped during the replay; the body is placed kinematically.
   - **Predator:** it keeps pursuing with its normal rules and can still catch the fly.
   - **Walking part unchanged:** nothing changes before takeoff, so takeoff times match runs without `--flight`.
-- **Result:** in `loom --flight` the Giant Fiber fires at 405 ms. The fly flies 36 mm in 0.17 s and the predator ends 28 mm away. In the investigation videos the flights range from 34 to 43 mm, and none was caught. The flight is deterministic for a given seed and takeoff time.
+- **Result:** in `loom --flight` the Giant Fiber fires at 405 ms. The fly flies 49 mm in 0.51 s and the predator ends 21 mm away. Over the 25 direction runs above the flights are 20–71 mm long; two head-on flights were caught in the air. The flight is deterministic for a given seed and takeoff time. (The videos in the investigations of 2 and 3 December were made with the earlier rule, away from the predator's true position.)
 - **Body turns:** in the recorded escapes the body heading differs from the direction of travel by up to ~70° (real flies slip sideways in evasive turns), so the replayed fly visibly turns while it flies.
 - **Limits:**
-  - The brain decides *when* (the GF spike), and the escape direction comes from the predator's position (a rule).
+  - The brain decides *when* (the GF spike) and *which side*. It cannot tell front from back.
   - The flight itself is a recorded escape flown by a trained controller, not steered by the brain's DNs.
   - Body pitch and wing angles are mapped onto NeuroMechFly approximately: only the wing stroke is used, not wing pitch or deviation.
 - `flight.py ... --video` also writes a close-up of the flybody model itself (`flight.mp4`).
 
 ## Caveats
-- No learning or neuromodulation. The nerve cord is optional; it decides the jump (TTMn), but walking is still produced by the CPG (see above). The model is silent at rest, so baseline walking is a constant drive.
+- No neuromodulation; learning only in the hybrid mushroom body; hunger is one number. The nerve cord is optional; it decides the jump (TTMn), but walking is still produced by the CPG (see above). The model is silent at rest, so baseline walking is a constant drive.
 - Senses are simplified rate codes (see `senses()`); the looming gain (`dtheta/1000*200`) sets how early the GF triggers.
 - Jump = brief uniform acceleration of all body segments (~0.3 m/s, up and away from the threat) with leg adhesion released; flygym 1.x cannot fly, so the fly hops, lands and walks again after 150 ms.
 - FlyGym pinned to 1.2.1 (Python 3.11); 2.x needs Python ≥3.12 and has a different API.

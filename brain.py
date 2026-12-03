@@ -4,7 +4,7 @@ Event-driven wrapper around the fly-brain PyTorch LIF model (Shiu et al. 2024).
 Same neuron/synapse equations and parameters as fly-brain/code/run_pytorch.py,
 but the recurrent input is computed only from neurons that spiked this step
 (rows of W^T gathered with scipy), instead of a full sparse mat-vec. On CPU this
-is ~100x faster because only a handful of the 138k neurons fire per 0.1 ms step.
+is much faster because only a handful of the 138k neurons fire per 0.1 ms step.
 
 The brain can be advanced in chunks (step_ms) with time-varying input rates, so
 it can be driven from a body/world simulation in closed loop.
@@ -60,6 +60,7 @@ class Brain:
         self.delay_steps = int(params["tDelay"] / dt)
         self.refrac_steps_default = int(round(params["tRefrac"] / dt))
         self.refrac_steps = np.full(self.n, self.refrac_steps_default, dtype=np.float32)
+        self.silenced = np.zeros(self.n, dtype=bool)
         self.reset()
 
     # ------------------------------------------------------------------ state
@@ -71,6 +72,7 @@ class Brain:
         self.spikes = np.zeros(n, dtype=bool)
         self.refrac = self.refrac_steps.copy()
         self.rates = np.zeros(n, dtype=np.float32)
+        self._head = 0
         self.t_ms = 0.0
 
     def idx(self, flywire_ids):
@@ -81,54 +83,56 @@ class Brain:
         self.rates[indices] = hz
 
     def silence(self, indices):
-        """Silence neurons: remove all their synapses (as in the repo's silencing)."""
+        """Silence neurons: remove all their synapses (as in the repo's silencing). They also ignore
+        Poisson drive, so a silenced sensory or activated neuron never spikes."""
         keep = np.ones(self.n, dtype=np.float32)
         keep[indices] = 0
         mask = sp.diags(keep)
         self.wt = (mask @ self.wt @ mask).tocsr()   # zero rows (outputs) and columns (inputs)
         self.wt.eliminate_zeros()
+        self.silenced[indices] = True
 
     # ------------------------------------------------------------------ sim
     def step_ms(self, ms):
-        """Advance `ms` milliseconds. Returns spike counts per neuron (int32 array)."""
+        """Advance `ms` milliseconds. Returns spike counts per neuron (int32 array).
+
+        Same update order as AlphaLIF.forward in the repo. The delay line is a ring buffer and the state
+        arrays are updated in place (1.5x faster than rolling the buffer; spikes are identical)."""
         p, n = self.p, self.n
         steps = int(round(ms / self.dt))
         counts = np.zeros(n, dtype=np.int32)
         stim_p = self.rates * (self.dt / 1000.0)
         stim_idx = np.flatnonzero(stim_p)
+        stim_pi = stim_p[stim_idx]
+        kick = p["wScale"] * p["scalePoisson"]
+        v, g, refrac, spikes = self.v, self.g, self.refrac, self.spikes
+        ring, h = self.delay, self._head
+        any_silenced = bool(self.silenced.any())
         for _ in range(steps):
-            # --- recurrent input from last step's spikes (event-driven)
-            fired = np.flatnonzero(self.spikes)
-            if fired.size:
-                rec = np.asarray(self.wt[fired].sum(axis=0)).ravel().astype(np.float32)
-                rec *= p["wScale"]
-            else:
-                rec = None
-
-            # --- refractory counter (same as AlphaLIF.forward)
-            self.refrac = np.where(self.spikes, 0.0, self.refrac + 1.0).astype(np.float32)
-            not_refrac = self.refrac >= self.refrac_steps
-
-            # --- synapse: conductance update uses OLD g for the voltage (as in the repo)
-            g_old = self.g
-            g_new = g_old * (1 - self.syn_factor) + self.delay[0] * not_refrac
-            self.delay = np.roll(self.delay, -1, axis=0)
-            self.delay[-1] = 0.0 if rec is None else rec
-
-            # --- Poisson stimulus straight into V
-            v = self.v
+            fired = np.flatnonzero(spikes)          # last step's spikes
+            refrac += 1.0
+            refrac[fired] = 0.0
+            # Poisson stimulus straight into V. Silenced neurons still draw their random numbers (so
+            # the random stream of all other neurons is the same with and without the lesion).
             if stim_idx.size:
-                hit = stim_idx[self.rng.random(stim_idx.size) < stim_p[stim_idx]]
-                v[hit] += p["wScale"] * p["scalePoisson"]
-
-            # --- LIF
-            v += self.mem_factor * (g_old - (v - p["vRest"]))
-            spk = v > p["vThreshold"]
-            v[spk] = p["vReset"]
-            g_new[spk] = 0.0
-
-            self.v, self.g, self.spikes = v, g_new, spk
-            counts += spk
+                hit = stim_idx[self.rng.random(stim_idx.size) < stim_pi]
+                if any_silenced:
+                    hit = hit[~self.silenced[hit]]
+                v[hit] += kick
+            v += self.mem_factor * (g - (v - p["vRest"]))          # voltage uses the OLD conductance
+            g *= 1 - self.syn_factor
+            g += ring[h] * (refrac >= self.refrac_steps)           # input that left tDelay ago arrives
+            if fired.size:                                         # event-driven recurrent input
+                ring[h] = np.asarray(self.wt[fired].sum(axis=0)).ravel()
+                ring[h] *= p["wScale"]
+            else:
+                ring[h] = 0.0
+            h = (h + 1) % ring.shape[0]
+            spikes = v > p["vThreshold"]
+            v[spikes] = p["vReset"]
+            g[spikes] = 0.0
+            counts += spikes
+        self.spikes, self._head = spikes, h
         self.t_ms += steps * self.dt
         return counts
 

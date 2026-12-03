@@ -92,11 +92,15 @@ def analyse(run_dir, ids, wt):
         heading_change=float(((tl.heading.iloc[-1] - tl.heading.iloc[0] + 180) % 360) - 180),
         food={},
     )
+    fed_rows = tl[tl["mode"] == "feeding"]
+    if meta.get("meal_ms") and len(fed_rows) and "hunger" in tl:
+        outcome["meal"] = dict(fed_ms=float(len(fed_rows) * chunk_ms), stopped_ms=float(fed_rows.t_ms.max()),
+                               hunger_end=float(tl.hunger.iloc[-1]))
     if "odor_conc" in tl:
         inod = tl[tl.odor_conc > 0.3]
         outcome["odor"] = dict(name=meta["config"]["odor"]["name"], trained=meta.get("trained", []),
                                active=float(inod.n_active.mean()) if len(inod) else 0.0,
-                               turn_ms=int((inod["mode"] == "turn").sum() * 5))
+                               turn_ms=int((inod["mode"] == "turn").sum() * chunk_ms))
     if "on_food" in tl:
         for patch, g in tl[tl.on_food.notna() & (tl.on_food != "")].groupby("on_food"):
             fed = g[g["mode"] == "feeding"]
@@ -167,6 +171,12 @@ def outcome_text(r):
         parts.append(f"flew away (flybody): {fl['distance_flown_mm']:.0f} mm in {fl['duration_s'] * 1000:.0f} ms, "
                      f"predator {fl['final_predator_distance_mm']:.0f} mm behind" +
                      ("" if fl["caught_in_flight_s"] is None else " but CAUGHT in flight"))
+    ed = r["meta"].get("escape_direction")
+    if fl and ed and ed.get("error_deg") is not None:
+        parts.append(f"escape direction from {ed['source']}: {ed['error_deg']:.0f}° off straight away from the predator")
+    if r["meta"].get("meal_ms") and o.get("meal"):
+        parts.append(f"ate for {o['meal']['fed_ms']:.0f} ms, stopped at {o['meal']['stopped_ms']:.0f} ms with hunger "
+                     f"{o['meal']['hunger_end']:.2f} and walked on")
     if o["turn_chunks"]:
         parts.append(f"steered for {o['turn_chunks'] * 5} ms (heading change {o['heading_change']:+.0f}°)")
     if o["backward_chunks"]:
@@ -211,10 +221,10 @@ def main():
             continue
         txt = (d / "summary.md").read_text()
         n_exp = sum(1 for _ in (d / "experiments.jsonl").open()) if (d / "experiments.jsonl").exists() else 0
-        sci.append(dict(id=d.name, summary_md=txt, review_md=(d / "review.md").read_text() if (d / "review.md").exists() else "",
+        sci.append(dict(id=d.name, summary_md=txt, review_md="\n\n".join((d / f).read_text() for f in ("review.md", "review_auto.md") if (d / f).exists()),
                         experiments=n_exp))
     data["scientist"] = sci
-    html = (ROOT / "report_template.html").read_text().replace("__DATA__", json.dumps(data, default=float))
+    html = (ROOT / "report_template.html").read_text().replace("__DATA__", json.dumps(data, default=float).replace("</", "<\\/"))
     (ROOT / "report.html").write_text(html)
     print(f"-> {ROOT / 'report.html'}")
 

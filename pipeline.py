@@ -4,6 +4,8 @@ Complete pipeline for one AI-scientist experiment, from question to report.
     .venv/bin/python pipeline.py                         # the built-in example question
     .venv/bin/python pipeline.py "your question" --max-runs 8
     .venv/bin/python pipeline.py --reuse results/scientist/20261202-214119   # skip the model, rebuild report
+    .venv/bin/python pipeline.py --queue questions.txt   # one question per line, run one after another
+                                                         # (e.g. overnight; lines starting with # are skipped)
 
 Steps:
   1. preflight   venv, fly-sim data, llama-server (:8088) and Ghost (:8000) reachable, Ghost key present
@@ -34,6 +36,7 @@ METRICS = [   # the main measure per scenario: the first one the intact fly actu
     ("escape_latency_after_launch_ms", "Escape latency after predator launch (ms)"),
     ("first_takeoff_ms", "First takeoff (ms)"),
     ("feeding_ms", "Time spent feeding (ms)"),
+    ("odor_turning_ms", "Turning inside the odor (ms)"),
     ("max_GF_hz", "Peak Giant Fiber rate (Hz)"),
 ]
 
@@ -47,8 +50,10 @@ def preflight(need_llm=True):
     problems = []
     if not PY.exists():
         problems.append(f"missing venv: {PY}")
-    if not (ROOT / "data").exists() and not (ROOT / "cache").exists():
-        problems.append("fly-sim data/cache folders not found")
+    for f in ("fly-brain/data/2025_Connectivity_783.parquet", "fly-brain/data/2025_Completeness_783.csv",
+              "annotations/neuron_annotations.tsv"):
+        if not (ROOT / f).exists():
+            problems.append(f"missing {f} (see README, Setup)")
     model = None
     if need_llm:
         try:
@@ -76,7 +81,8 @@ def run_scientist(question, max_runs, max_steps):
                                               text=True) as p:
         for line in p.stdout:
             f.write(line)
-            if re.match(r"^\[\d+\] [a-z_]+\(", line) or line.startswith("[") and "model:" in line:
+            if re.match(r"^\[\d+\] [a-z_]+\(", line) or line.startswith("[") and "model:" in line or \
+                    line.startswith(("  (Ghost", "Stopped early", "Reviewing", "  LLM call failed")):
                 print("  " + line.rstrip()[:160], flush=True)
             if line.startswith("Done: "):
                 wd = Path(line[6:].strip())
@@ -106,22 +112,27 @@ def load_experiments(wd):
     f = wd / "experiments.jsonl"
     for line in (f.read_text().splitlines() if f.exists() else []):
         e = json.loads(line)
-        key = (e["scenario"], e["manipulation"])
+        cond = e.get("condition", e["scenario"])       # scenario + model variant (nerve cord, flyvis eyes)
+        key = (cond, e["manipulation"], e["seeds"])
         if key in seen:
             continue
         seen.add(key)
         a = e.get("args") or {}
         sil, act = (a.get("silence") or [], a.get("activate") or {}) if a else parse_manipulation(e["manipulation"])
-        exps.append(dict(scenario=e["scenario"], manipulation=e["manipulation"], silence=sil, activate=act,
-                         seeds=e["seeds"], result=e["result"], baseline=e.get("intact_baseline")))
+        exps.append(dict(scenario=cond, base_scenario=e["scenario"], manipulation=e["manipulation"], silence=sil,
+                         activate=act, seeds=e["seeds"], result=e["result"], baseline=e.get("intact_baseline"),
+                         change=e.get("change_vs_intact"), train=a.get("train") or [], hunger=a.get("hunger"),
+                         vnc=bool(a.get("nerve_cord")), vision=a.get("eyes") or "geom",
+                         flight=e.get("flight_after_takeoff")))
     # every scenario needs an intact row; the tool caches it, so read it from the baseline if not run directly
-    for sc in {e["scenario"] for e in exps}:
+    for sc in sorted({e["scenario"] for e in exps}):
         if not any(e["scenario"] == sc and e["manipulation"] == "intact" for e in exps):
             b = next((e for e in exps if e["scenario"] == sc and e["baseline"]), None)
             cache = ROOT / "results" / "scientist" / "cache" / f"{sc}_intact_s{b['seeds'] if b else 3}_dNone.json"
             if cache.exists():
-                exps.insert(0, dict(scenario=sc, manipulation="intact", silence=[], activate={},
-                                    seeds=b["seeds"] if b else 3, result=json.loads(cache.read_text()), baseline=None))
+                exps.insert(0, dict(scenario=sc, base_scenario=sc, manipulation="intact", silence=[], activate={},
+                                    seeds=b["seeds"] if b else 3, result=json.loads(cache.read_text()), baseline=None,
+                                    change=None, train=[], hunger=None, vnc=False, vision="geom", flight=None))
     return exps
 
 
@@ -153,16 +164,22 @@ def pick_videos(exps, limit):
 
 
 def _render(job):
-    scenario, silence, activate, outdir = job
     import contextlib
     import io
+    if job["vision"] == "flyvis":
+        import torch
+        torch.set_num_threads(1)
     import fly_world as fw
-    # with a predator, a takeoff hands over to the real flybody flight (walking video + flight video)
-    flight = "predator" in fw.SCENARIOS[scenario]
+    # the same settings as the experiment it illustrates (seed 0); with a predator, a takeoff is followed
+    # by the flybody escape flight, as in the experiments (old runs: experiments hopped, videos fly)
+    flight = job["flight"]
+    if flight is None:
+        flight = "predator" in fw.SCENARIOS[job["scenario"]]
     with contextlib.redirect_stdout(io.StringIO()):
-        fw.run(scenario, video=True, silence=tuple(silence), seed=0, outdir=outdir, activate=activate or None,
-               flight=flight)
-    return outdir
+        fw.run(job["scenario"], video=True, silence=tuple(job["silence"]), seed=0, outdir=job["outdir"],
+               activate=job["activate"] or None, train=job["train"] or None, hunger=job["hunger"],
+               vnc=job["vnc"], vision=job["vision"], flight=flight)
+    return job["outdir"]
 
 
 def render_videos(wd, picks):
@@ -171,7 +188,9 @@ def render_videos(wd, picks):
         out = wd / "videos" / f"{e['scenario']}__{e['manipulation']}"
         e["video"] = out / "video.mp4"
         if not e["video"].exists():
-            jobs.append((e["scenario"], e["silence"], e["activate"], str(out)))
+            jobs.append(dict(scenario=e["base_scenario"], silence=e["silence"], activate=e["activate"],
+                             train=e["train"], hunger=e["hunger"], vnc=e["vnc"], vision=e["vision"],
+                             flight=e["flight"], outdir=str(out)))
     if jobs:
         with ProcessPoolExecutor(min(len(jobs), 4)) as ex:
             for out in ex.map(_render, jobs):
@@ -202,15 +221,22 @@ def build_report(wd, model, exps, videos):
         rows = []
         for e in sorted((e for e in exps if e["scenario"] == sc), key=lambda e: e["manipulation"] != "intact"):
             r = e["result"]
+            ch = (e.get("change") or {}).get(key) or {}
+            verdict = ch.get("verdict") or ("" if e["manipulation"] == "intact" or e.get("change") is None else "no change")
+            if "mean_change" in ch:
+                verdict += f" ({ch['mean_change']:+g})"
+            fed = r.get("seeds_that_fed_on") or {}
             rows.append(dict(name=e["manipulation"], mean=r.get(f"mean_{key}"), sd=r.get(f"sd_{key}"),
                              seeds=[s.get(key) for s in r.get("per_seed", [])], caught=r.get("caught"),
-                             escaped=r.get("escaped"), feeding=r.get("mean_feeding_ms")))
+                             escaped=r.get("escaped"), feeding=r.get("mean_feeding_ms"), verdict=verdict,
+                             partial=r.get(f"n_{key}"), fed_on=", ".join(f"{k} {v}" for k, v in fed.items())))
         groups.append(dict(scenario=sc, metric=label, rows=rows))
     vids = [dict(title=f"{v['scenario']} · {v['manipulation'].replace('_', ' ')}",
                  src="data:video/mp4;base64," + base64.b64encode(v["video"].read_bytes()).decode()) for v in videos]
     model = Path(model).stem if model else "local model"
     data = dict(question=question, model=model, run=wd.name, summary_md=summary_md,
-                review_md=(wd / "review.md").read_text() if (wd / "review.md").exists() else "",
+                review_md="\n\n".join((wd / f).read_text() for f in ("review.md", "review_auto.md") if (wd / f).exists()),
+                stopped=run.get("stopped"),
                 turns=run.get("model_turns"), minutes=run.get("minutes"), groups=groups, videos=vids,
                 steps=investigation_steps(wd))
     html = TEMPLATE.replace("__DATA__", json.dumps(data).replace("</", "<\\/"))
@@ -242,7 +268,7 @@ details{border-top:1px solid var(--grid);padding:6px 0}summary{cursor:pointer}.c
 <div class="meta" id="meta"></div><h1 id="q"></h1>
 <div class="card"><h2>Answer</h2><div id="ans"></div></div>
 <div class="card"><h2>Experiments</h2><div class="sub">Each closed-loop experiment, per scenario: bar = mean over seeds, dots = individual seeds. Gray = intact fly, blue = manipulation.</div><div id="charts"></div></div>
-<div class="card" id="vcard"><h2>Videos</h2><div class="sub">Seed 0, re-rendered: the intact fly in each scenario, and the manipulation that changed its main measure most. With a predator, the fly takes off at the first Giant Fiber spike and flies away: a flybody escape flight (trained wing controller and aerodynamics), chosen to point away from the predator and replayed on the same body, in the same scene and camera, at the same 0.1× speed.</div><div class="vids" id="vids"></div></div>
+<div class="card" id="vcard"><h2>Videos</h2><div class="sub">Seed 0 of the experiment, re-rendered with a camera: the intact fly in each scenario, and the manipulation that changed its main measure most. With a predator, the fly takes off at the first Giant Fiber spike and flies away: a flybody escape flight (trained wing controller and aerodynamics), chosen to point away from the predator and replayed on the same body, in the same scene and camera, at the same 0.1× speed.</div><div class="vids" id="vids"></div></div>
 <div class="card"><h2>All experiments</h2><div style="overflow-x:auto"><table id="tbl"></table></div></div>
 <div class="card"><h2>How the model investigated</h2><div class="sub">Every model turn: its reasoning (when it wrote any) and the tools it called.</div><div id="steps"></div></div>
 </main><div id="tip"></div>
@@ -291,8 +317,11 @@ document.querySelectorAll("[data-tip]").forEach(el => { el.addEventListener("mou
 if (!D.videos.length) document.getElementById("vcard").hidden = true;
 D.videos.forEach(v => document.getElementById("vids").insertAdjacentHTML("beforeend", `<div><video controls muted loop playsinline src="${v.src}"></video><div class="vt">${esc(v.title)}</div></div>`));
 
-let t = `<tr><th>Scenario</th><th>Manipulation</th><th>Main measure</th><th class="n">Mean</th><th class="n">SD</th><th>Seeds</th><th class="n">Caught</th><th class="n">Escaped</th><th class="n">Feeding (ms)</th></tr>`;
-D.groups.forEach(g => g.rows.forEach(r => t += `<tr><td>${esc(g.scenario)}</td><td>${esc(r.name)}</td><td>${esc(g.metric)}</td><td class="n">${fmt(r.mean)}</td><td class="n">${fmt(r.sd)}</td><td>${r.seeds.map(fmt).join(", ")}</td><td class="n">${esc(r.caught)}</td><td class="n">${esc(r.escaped)}</td><td class="n">${fmt(r.feeding)}</td></tr>`));
+const hasFed = D.groups.some(g => g.rows.some(r => r.fed_on)), hasV = D.groups.some(g => g.rows.some(r => r.verdict));
+let t = `<tr><th>Scenario</th><th>Manipulation</th><th>Main measure</th><th class="n">Mean</th><th class="n">SD</th><th>Seeds</th>${hasV ? "<th>Change vs intact (paired)</th>" : ""}<th class="n">Caught</th><th class="n">Escaped</th><th class="n">Feeding (ms)</th>${hasFed ? "<th>Seeds that fed, by patch</th>" : ""}</tr>`;
+D.groups.forEach(g => g.rows.forEach(r => t += `<tr><td>${esc(g.scenario)}</td><td>${esc(r.name)}</td><td>${esc(g.metric)}</td><td class="n">${fmt(r.mean)}${r.partial ? "*" : ""}</td><td class="n">${fmt(r.sd)}</td><td>${r.seeds.map(fmt).join(", ")}</td>${hasV ? `<td>${esc(r.verdict || "")}</td>` : ""}<td class="n">${esc(r.caught)}</td><td class="n">${esc(r.escaped)}</td><td class="n">${fmt(r.feeding)}</td>${hasFed ? `<td>${esc(r.fed_on || "")}</td>` : ""}</tr>`));
+if (D.groups.some(g => g.rows.some(r => r.partial))) document.getElementById("tbl").insertAdjacentHTML("afterend", `<div class="sub">* mean of only the seeds that showed the response; the “–” seeds did not.</div>`);
+if (D.stopped) document.getElementById("ans").insertAdjacentHTML("afterbegin", `<div class="review"><b>This investigation stopped early:</b> ${esc(D.stopped)}</div>`);
 document.getElementById("tbl").innerHTML = t;
 
 D.steps.forEach(st => document.getElementById("steps").insertAdjacentHTML("beforeend",
@@ -302,34 +331,14 @@ D.steps.forEach(st => document.getElementById("steps").insertAdjacentHTML("befor
 
 
 # ----------------------------------------------------------------------------- main
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("question", nargs="?", default=EXAMPLE)
-    ap.add_argument("--max-runs", type=int, default=10, help="closed-loop experiments the model may run")
-    ap.add_argument("--max-steps", type=int, default=40, help="model turns")
-    ap.add_argument("--reuse", type=Path, help="existing results/scientist/<run> folder: skip the model")
-    ap.add_argument("--videos", type=int, default=4, help="max videos to render (0 = none)")
-    ap.add_argument("--no-main-report", action="store_true", help="don't rebuild the overall report.html")
-    ap.add_argument("--open", action="store_true", help="open the report when done")
-    a = ap.parse_args()
+def run_one(a, question, model):
     t0 = time.time()
-
-    say("1/5 preflight", "checking venv, data, llama-server and Ghost")
-    model = preflight(need_llm=a.reuse is None)
-    if model is None:
-        try:
-            with urllib.request.urlopen("http://127.0.0.1:8088/v1/models", timeout=3) as r:
-                model = json.loads(r.read())["data"][0]["id"]
-        except Exception:      # noqa: BLE001 -- only for the report's byline
-            pass
-    print(f"  ok{f' (model: {model})' if model else ''}")
-
     if a.reuse:
         wd = a.reuse.resolve()
         say("2/5 scientist", f"reusing {wd.name}")
     else:
-        say("2/5 scientist", f"{a.question}\n  budget: {a.max_runs} experiments, {a.max_steps} turns (so far 9-18 min)")
-        wd = run_scientist(a.question, a.max_runs, a.max_steps)
+        say("2/5 scientist", f"{question}\n  budget: {a.max_runs} experiments, {a.max_steps} turns (so far 9-18 min)")
+        wd = run_scientist(question, a.max_runs, a.max_steps)
     exps = load_experiments(wd)
     if not exps:
         print("  the model ran no closed-loop experiments; the report will show its reasoning only")
@@ -347,6 +356,46 @@ def main():
         print(f"  {ROOT / 'report.html'}")
 
     print(f"\nDone in {(time.time() - t0) / 60:.1f} min. Experiment report: {rep}")
+    return rep
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("question", nargs="?", default=EXAMPLE)
+    ap.add_argument("--max-runs", type=int, default=10, help="closed-loop experiments the model may run")
+    ap.add_argument("--max-steps", type=int, default=40, help="model turns")
+    ap.add_argument("--reuse", type=Path, help="existing results/scientist/<run> folder: skip the model")
+    ap.add_argument("--queue", type=Path, help="text file with one question per line: run them one after another")
+    ap.add_argument("--videos", type=int, default=4, help="max videos to render (0 = none)")
+    ap.add_argument("--no-main-report", action="store_true", help="don't rebuild the overall report.html")
+    ap.add_argument("--open", action="store_true", help="open the report when done")
+    a = ap.parse_args()
+
+    say("1/5 preflight", "checking venv, data, llama-server and Ghost")
+    model = preflight(need_llm=a.reuse is None)
+    if model is None:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:8088/v1/models", timeout=3) as r:
+                model = json.loads(r.read())["data"][0]["id"]
+        except Exception:      # noqa: BLE001 -- only for the report's byline
+            pass
+    print(f"  ok{f' (model: {model})' if model else ''}")
+
+    if a.queue:
+        questions = [q.strip() for q in a.queue.read_text().splitlines() if q.strip() and not q.lstrip().startswith("#")]
+        done = []
+        for i, q in enumerate(questions, 1):
+            print(f"\n########## question {i}/{len(questions)} ##########", flush=True)
+            try:
+                done.append((q, run_one(a, q, model)))
+            except (SystemExit, Exception) as e:      # noqa: BLE001 -- one failed question must not stop the night
+                print(f"  FAILED: {e}")
+                done.append((q, None))
+        print("\n########## queue finished ##########")
+        for q, rep in done:
+            print(f"  {'ok    ' if rep else 'FAILED'}  {q[:90]}\n          {rep or ''}")
+        return
+    rep = run_one(a, a.question, model)
     if a.open:
         subprocess.run(["open", str(rep)], check=False)
 
